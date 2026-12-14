@@ -11,9 +11,8 @@ until a need for it shows up. Settled 2026-12-11.
 through the commit status API, for tokens that can write statuses but not
 checks, such as a personal access token outside Actions, was set aside for
 now and is to be explored later. Statuses carry only a state, a short
-description and a link, with no output or annotations; see
-[the auth research](research/20261211-checkmuxer-v1/auth.md). Settled
-2026-12-11.
+description and a link, with no output or annotations.
+Settled 2026-12-11.
 
 **No `declare`**: a `declare NAME...` command, showing every check as
 queued from the start of the job for `run` and `begin` to claim by name, was
@@ -38,9 +37,8 @@ is in its own check run as well. Settled 2026-12-11.
 but its check runs land in whichever `github-actions` suite comes first on
 the sha, which can be another workflow's. No personal access token can create
 check runs. So checkmuxer supports a GitHub App of its own, set up with
-`github app setup`, and makes no personal access tokens. See
-[the auth research](research/20261211-checkmuxer-v1/auth.md). Settled
-2026-12-11.
+`github app setup`, and makes no personal access tokens.
+Settled 2026-12-11.
 
 **`begin` and `end`**: one check can cover several commands, a pipeline or a
 script, which a command prefix can't. A private port left four tasks
