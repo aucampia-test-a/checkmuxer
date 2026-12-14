@@ -1,0 +1,248 @@
+package spec
+
+import (
+	"bytes"
+	"errors"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// DefaultTimeout is how long a command may run before it is killed, so a
+// hang fails its test rather than the whole run.
+const DefaultTimeout = 30 * time.Second
+
+const pollInterval = 10 * time.Millisecond
+
+// Options configure a command run.
+type Options struct {
+	Env   Env
+	Dir   string
+	Stdin string
+	// Path is put on PATH ahead of checkmuxer's directory and the system's,
+	// for stub commands.
+	Path []string
+	// Timeout replaces DefaultTimeout.
+	Timeout time.Duration
+}
+
+// Result is how a command ended.
+type Result struct {
+	Stdout   string
+	Stderr   string
+	ExitCode int
+	// TimedOut says the command, or something holding its output, was
+	// still running at the deadline, and was killed.
+	TimedOut bool
+}
+
+// Process is a started command.
+type Process struct {
+	cmd            *exec.Cmd
+	stdout, stderr lockedBuffer
+	timer          *time.Timer
+	timedOut       chan struct{}
+}
+
+// Start starts argv in a session of its own, as a terminal starts its
+// shell, with checkmuxer on PATH. The whole session is killed at the
+// deadline.
+func Start(t *testing.T, opts Options, argv ...string) *Process {
+	t.Helper()
+
+	p := &Process{timedOut: make(chan struct{})}
+
+	p.cmd = exec.Command(argv[0], argv[1:]...) //nolint:noctx // The deadline kills the whole session.
+	p.cmd.Dir = opts.Dir
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	p.cmd.Stdin = strings.NewReader(opts.Stdin)
+	p.cmd.Stdout = &p.stdout
+	p.cmd.Stderr = &p.stderr
+	p.cmd.WaitDelay = time.Second
+	p.cmd.Env = environ(t, opts)
+
+	if err := p.cmd.Start(); err != nil {
+		t.Fatalf("starting %v: %v", argv, err)
+	}
+
+	timeout := opts.Timeout
+	if timeout == 0 {
+		timeout = DefaultTimeout
+	}
+
+	p.timer = time.AfterFunc(timeout, func() {
+		close(p.timedOut)
+
+		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+	})
+
+	t.Cleanup(func() {
+		if p.timer.Stop() {
+			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+		}
+	})
+
+	return p
+}
+
+// lockedBuffer is a bytes.Buffer that can be read while the command writes.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+// WaitForStderr waits until the command's stderr matches re, and returns
+// the submatches.
+func (p *Process) WaitForStderr(t *testing.T, re *regexp.Regexp) []string {
+	t.Helper()
+
+	deadline := time.Now().Add(DefaultTimeout)
+	for {
+		if m := re.FindStringSubmatch(p.stderr.String()); m != nil {
+			return m
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("stderr never matched %s: %s", re, p.stderr.String())
+		}
+
+		time.Sleep(pollInterval)
+	}
+}
+
+// Signal sends sig to the started command itself.
+func (p *Process) Signal(sig syscall.Signal) error {
+	return p.cmd.Process.Signal(sig)
+}
+
+// SignalGroup sends sig to the command's process group, as a terminal's
+// Ctrl-C does.
+func (p *Process) SignalGroup(sig syscall.Signal) error {
+	return syscall.Kill(-p.cmd.Process.Pid, sig)
+}
+
+// KillSession kills every process in the command's session, as a cancelled
+// job's runner does.
+func (p *Process) KillSession() {
+	_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// Wait waits for the command and for its output to close.
+func (p *Process) Wait() Result {
+	err := p.cmd.Wait()
+	p.timer.Stop()
+
+	res := Result{Stdout: p.stdout.String(), Stderr: p.stderr.String(), ExitCode: p.cmd.ProcessState.ExitCode()}
+
+	select {
+	case <-p.timedOut:
+		res.TimedOut = true
+	default:
+	}
+
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) && !errors.Is(err, exec.ErrWaitDelay) && !res.TimedOut {
+		res.Stderr += "\n[spec: " + err.Error() + "]"
+	}
+
+	return res
+}
+
+// Run runs argv as Start does and waits for it.
+func Run(t *testing.T, opts Options, argv ...string) Result {
+	t.Helper()
+
+	return Start(t, opts, argv...).Wait()
+}
+
+// Checkmuxer runs checkmuxer with args.
+func Checkmuxer(t *testing.T, opts Options, args ...string) Result {
+	t.Helper()
+
+	return Run(t, opts, append([]string{binary}, args...)...)
+}
+
+// StartCheckmuxer starts checkmuxer with args, as Start does.
+func StartCheckmuxer(t *testing.T, opts Options, args ...string) *Process {
+	t.Helper()
+
+	return Start(t, opts, append([]string{binary}, args...)...)
+}
+
+// GitHubFake runs `checkmuxer github fake` with args, as Run does.
+func GitHubFake(t *testing.T, opts Options, args ...string) Result {
+	t.Helper()
+
+	return Run(t, opts, append([]string{binary, "github", "fake"}, args...)...)
+}
+
+// StartGitHubFake starts `checkmuxer github fake` with args, as Start does.
+func StartGitHubFake(t *testing.T, opts Options, args ...string) *Process {
+	t.Helper()
+
+	return Start(t, opts, append([]string{binary, "github", "fake"}, args...)...)
+}
+
+// Shell runs script with sh.
+func Shell(t *testing.T, opts Options, script string) Result {
+	t.Helper()
+
+	return Run(t, opts, "sh", "-c", script)
+}
+
+func environ(t *testing.T, opts Options) []string {
+	t.Helper()
+
+	readSources(t)
+
+	path := append(append([]string{}, opts.Path...), filepath.Dir(binary), os.Getenv("PATH"))
+	// TMPDIR is the test's own, so what a command leaves there, such as
+	// github fake's default report, goes with it.
+	env := Env{"PATH": strings.Join(path, string(os.PathListSeparator)), homeVar: t.TempDir(), "TMPDIR": t.TempDir()}
+
+	maps.Copy(env, opts.Env)
+
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		out = append(out, k+"="+v)
+	}
+
+	return out
+}
+
+// WaitForFile waits until path exists, or fails the test.
+func WaitForFile(t *testing.T, path string) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+
+		time.Sleep(pollInterval)
+	}
+
+	t.Fatalf("%s never appeared", path)
+}

@@ -1,0 +1,232 @@
+// Package setup registers a GitHub App for checkmuxer through GitHub's
+// manifest flow: a local page posts the manifest to GitHub, GitHub sends the
+// browser back to a listener on 127.0.0.1 with a code, and the code is
+// swapped for the app's credentials.
+package setup
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"net"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/aucampia/checkmuxer/internal/github"
+)
+
+const (
+	// Homepage is the app's homepage, and its webhook URL, which is never
+	// called since the webhook is off.
+	Homepage    = "https://github.com/aucampia/checkmuxer"
+	callback    = "/callback"
+	readTimeout = 10 * time.Second
+	stateBytes  = 32
+)
+
+// Manifest is a GitHub App manifest, as GitHub documents it.
+type Manifest struct {
+	Name               string            `json:"name"`
+	URL                string            `json:"url"`
+	Description        string            `json:"description"`
+	HookAttributes     HookAttributes    `json:"hook_attributes"`
+	RedirectURL        string            `json:"redirect_url"`
+	Public             bool              `json:"public"`
+	DefaultEvents      []string          `json:"default_events"`
+	DefaultPermissions map[string]string `json:"default_permissions"`
+}
+
+// HookAttributes is a manifest's webhook.
+type HookAttributes struct {
+	URL    string `json:"url"`
+	Active bool   `json:"active"`
+}
+
+// NewManifest is the manifest of a private app named name, with no webhook,
+// that can write check runs and upload SARIF, and that sends the browser
+// back to redirectURL.
+func NewManifest(name, redirectURL string) Manifest {
+	return Manifest{
+		Name:           name,
+		URL:            Homepage,
+		Description:    "Reports a CI job's steps as check runs of their own.",
+		HookAttributes: HookAttributes{URL: Homepage, Active: false},
+		RedirectURL:    redirectURL,
+		Public:         false,
+		DefaultEvents:  []string{},
+		DefaultPermissions: map[string]string{
+			"checks":          "write",
+			"security_events": "write",
+			"metadata":        "read",
+		},
+	}
+}
+
+// App is what registering the app returns.
+type App struct {
+	ID       int64
+	Slug     string
+	ClientID string
+	PEM      string
+}
+
+// Flow is one registration.
+type Flow struct {
+	// ServerURL is GitHub's web URL, such as https://github.com.
+	ServerURL string
+	// APIURL is GitHub's API URL, such as https://api.github.com.
+	APIURL string
+	// Org registers the app for an organization rather than the user.
+	Org  string
+	Name string
+
+	listener net.Listener
+	state    string
+}
+
+// Listen starts listening on a free port of 127.0.0.1. Start is the URL the
+// browser has to open.
+func (f *Flow) Listen(ctx context.Context) (string, error) {
+	var lc net.ListenConfig
+
+	l, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", fmt.Errorf("listening on 127.0.0.1: %w", err)
+	}
+
+	buf := make([]byte, stateBytes)
+	if _, err := rand.Read(buf); err != nil {
+		_ = l.Close()
+		return "", err
+	}
+
+	f.listener = l
+	f.state = hex.EncodeToString(buf)
+
+	return f.base() + "/", nil
+}
+
+//nolint:gochecknoglobals // Parsed once.
+var startPage = template.Must(template.New("start").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Register {{.Name}}</title></head>
+<body onload="document.forms[0].submit()">
+<form method="post" action="{{.Action}}">
+<input type="hidden" name="manifest" value="{{.Manifest}}">
+<p>Sending you to GitHub to register the GitHub App {{.Name}}.</p>
+<button type="submit">Continue to GitHub</button>
+</form>
+</body>
+</html>
+`))
+
+//nolint:gochecknoglobals // Parsed once.
+var donePage = template.Must(template.New("done").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>{{.}}</title></head>
+<body><p>{{.}}</p></body>
+</html>
+`))
+
+// Wait serves the start page and waits for GitHub to send the browser back,
+// then swaps the code for the app's credentials. It gives up when ctx ends.
+func (f *Flow) Wait(ctx context.Context) (App, error) {
+	manifest, err := json.Marshal(NewManifest(f.Name, f.base()+callback))
+	if err != nil {
+		return App{}, err
+	}
+
+	type result struct {
+		app App
+		err error
+	}
+
+	done := make(chan result, 1)
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = startPage.Execute(w, map[string]string{"Name": f.Name, "Action": f.formAction(), "Manifest": string(manifest)})
+	})
+
+	mux.HandleFunc("GET "+callback, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(f.state)) != 1 || q.Get("code") == "" {
+			http.Error(w, "This isn't the registration checkmuxer started.", http.StatusBadRequest)
+			return
+		}
+
+		app, err := f.convert(r.Context(), q.Get("code"))
+
+		msg := "Registered the GitHub App " + app.Slug + ". You can close this page and go back to the terminal."
+		if err != nil {
+			msg = "Registering the GitHub App failed; the terminal says why."
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = donePage.Execute(w, msg)
+
+		select {
+		case done <- result{app, err}:
+		default:
+		}
+	})
+
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: readTimeout}
+	serveErr := make(chan error, 1)
+
+	go func() { serveErr <- srv.Serve(f.listener) }()
+
+	defer func() {
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
+		defer cancel()
+
+		_ = srv.Shutdown(shutdown)
+	}()
+
+	select {
+	case res := <-done:
+		return res.app, res.err
+	case err := <-serveErr:
+		return App{}, err
+	case <-ctx.Done():
+		return App{}, fmt.Errorf("waiting for GitHub: %w", ctx.Err())
+	}
+}
+
+func (f *Flow) base() string { return "http://" + f.listener.Addr().String() }
+
+// formAction is where the browser posts the manifest.
+func (f *Flow) formAction() string {
+	path := "/settings/apps/new"
+	if f.Org != "" {
+		path = "/organizations/" + url.PathEscape(f.Org) + "/settings/apps/new"
+	}
+
+	return f.ServerURL + path + "?" + url.Values{"state": {f.state}}.Encode()
+}
+
+func (f *Flow) convert(ctx context.Context, code string) (App, error) {
+	client, err := github.NewClient(github.Options{APIURL: f.APIURL})
+	if err != nil {
+		return App{}, err
+	}
+
+	cfg, _, err := client.Apps.CompleteAppManifest(ctx, code)
+	if err != nil {
+		return App{}, fmt.Errorf("getting the GitHub App's credentials: %w", err)
+	}
+
+	app := App{ID: cfg.GetID(), Slug: cfg.GetSlug(), ClientID: cfg.GetClientID(), PEM: cfg.GetPEM()}
+	if app.Slug == "" || app.ClientID == "" || app.PEM == "" {
+		return app, errors.New("getting the GitHub App's credentials: GitHub's answer lacks the slug, client id or key")
+	}
+
+	return app, nil
+}

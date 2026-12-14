@@ -1,0 +1,257 @@
+package spec_test
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aucampia/checkmuxer/internal/state"
+	"github.com/aucampia/checkmuxer/tests/support/spec"
+)
+
+func TestFIFOsCaptureBothStreamsAndKeepThemApart(t *testing.T) {
+	t.Parallel()
+
+	fake := spec.Fake(t)
+	env := spec.ActionsEnv(t, fake)
+
+	res := spec.Shell(t, spec.Options{Env: env}, `
+		checkmuxer begin --fifo docs
+		IO_OUT="$(checkmuxer fifo docs stdout)"
+		IO_ERR="$(checkmuxer fifo docs stderr)"
+		{ echo built; echo "a warning" >&2; } >"$IO_OUT" 2>"$IO_ERR"
+		sleep 1
+		sh -c 'echo build failed >&2; exit 4' >"$IO_OUT" 2>"$IO_ERR"
+		checkmuxer end docs $?
+	`)
+
+	if res.TimedOut {
+		t.Fatalf("timed out: %+v", res)
+	}
+
+	if !strings.Contains(res.Stdout, "built\n") || strings.Contains(res.Stdout, "warning") {
+		t.Errorf("stdout = %q, want only the commands' stdout", res.Stdout)
+	}
+
+	if !strings.Contains(res.Stderr, "a warning\n") || !strings.Contains(res.Stderr, "build failed\n") || strings.Contains(res.Stderr, "built") {
+		t.Errorf("stderr = %q, want only the commands' stderr", res.Stderr)
+	}
+
+	run := onlyCheckRun(t, fake)
+	if run.Conclusion != "failure" || run.Updates != 1 || !strings.Contains(run.Output.Summary, "Exit code 4") {
+		t.Errorf("check run = %+v, want failure from exit code 4", run)
+	}
+
+	for _, want := range []string{"built", "a warning", "build failed"} {
+		if !strings.Contains(run.Output.Text, want) {
+			t.Errorf("output text = %q, want %q", run.Output.Text, want)
+		}
+	}
+}
+
+func TestBeginFIFOEvalRedirectsTheRestOfAScript(t *testing.T) {
+	t.Parallel()
+
+	fake := spec.Fake(t)
+	env := spec.ActionsEnv(t, fake)
+
+	res := spec.Shell(t, spec.Options{Env: env}, `
+		set -eu
+		eval "$(checkmuxer begin --fifo --eval pulumi-version)"
+		cli_version=3.1
+		echo "cli $cli_version"
+		echo "sdk 3.2" >&2
+		[ "$cli_version" = 3.2 ]
+	`)
+
+	if res.TimedOut {
+		t.Fatalf("timed out: %+v", res)
+	}
+
+	if res.ExitCode != 1 {
+		t.Errorf("exit code = %d, want the script's own 1", res.ExitCode)
+	}
+
+	if !strings.Contains(res.Stdout+res.Stderr, "cli 3.1") || !strings.Contains(res.Stdout+res.Stderr, "sdk 3.2") {
+		t.Errorf("job log = %q + %q, want the script's output", res.Stdout, res.Stderr)
+	}
+
+	run := onlyCheckRun(t, fake)
+	if run.Conclusion != "failure" || !strings.Contains(run.Output.Text, "cli 3.1") || !strings.Contains(run.Output.Text, "sdk 3.2") {
+		t.Errorf("check run = %+v", run)
+	}
+}
+
+func TestFIFOOutputAtEndHoldsNoPipe(t *testing.T) {
+	t.Parallel()
+
+	for name, extra := range map[string][]string{
+		"under mise":            {"MISE_TASK_NAME", "docs"},
+		"with --job-log at-end": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := spec.Fake(t)
+			env := spec.ActionsEnv(t, fake).With(extra...)
+
+			flag := ""
+			if extra == nil {
+				flag = "--job-log at-end"
+			}
+
+			res := spec.Shell(t, spec.Options{Env: env}, fmt.Sprintf(`
+				checkmuxer begin --fifo %s docs | cat
+				echo "begin returned"
+				echo built >"$(checkmuxer fifo docs stdout)"
+				checkmuxer end docs 0
+			`, flag))
+
+			if res.TimedOut {
+				t.Fatalf("timed out, so something held begin's output: %+v", res)
+			}
+
+			if !strings.Contains(res.Stdout, "begin returned\nbuilt\n") {
+				t.Errorf("stdout = %q, want end to print the output after begin returned", res.Stdout)
+			}
+
+			if run := onlyCheckRun(t, fake); run.Conclusion != "success" || !strings.Contains(run.Output.Text, "built") {
+				t.Errorf("check run = %+v", run)
+			}
+		})
+	}
+}
+
+func TestFIFOsOutsideActionsGoStraightThrough(t *testing.T) {
+	t.Parallel()
+
+	fake := spec.Fake(t)
+	env := spec.ActionsEnv(t, fake).With("GITHUB_ACTIONS", "")
+
+	res := spec.Shell(t, spec.Options{Env: env}, `
+		set -eu
+		checkmuxer fifo lint stdout
+		checkmuxer fifo lint stderr
+		printf 'eval:[%s]\n' "$(checkmuxer begin --fifo --eval lint)"
+		checkmuxer begin --fifo lint
+		echo out >"$(checkmuxer fifo lint stdout)"
+		echo err 2>"$(checkmuxer fifo lint stderr)" >&2
+		checkmuxer end lint 0
+	`)
+
+	if res.TimedOut {
+		t.Fatalf("timed out: %+v", res)
+	}
+
+	if want := "/dev/stdout\n/dev/stderr\neval:[]\nout\n"; res.Stdout != want || res.Stderr != "err\n" {
+		t.Errorf("result = %+v, want stdout %q and stderr %q", res, want, "err\n")
+	}
+
+	if len(fake.Requests()) != 0 || len(spec.StateFiles(t, env)) != 0 {
+		t.Error("API requests or state outside Actions")
+	}
+}
+
+func TestACollectorWithoutEndStopsByItself(t *testing.T) {
+	t.Parallel()
+
+	fake := spec.Fake(t)
+	env := spec.ActionsEnv(t, fake)
+
+	res := spec.Shell(t, spec.Options{Env: env}, `
+		checkmuxer begin --fifo --job-log at-end abandoned
+		echo "last words" >"$(checkmuxer fifo abandoned stdout)"
+	`)
+
+	if res.TimedOut {
+		t.Fatalf("timed out: %+v", res)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for {
+		records, _ := spec.Journal(t, env)
+
+		stopped := false
+		for _, r := range records {
+			stopped = stopped || r.Event == state.EventCollectorStopped
+		}
+
+		if stopped {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("the collector was still running 10s after its shell exited")
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if files := spec.StateFiles(t, env); !containsFileWith(files, "last words") {
+		t.Error("the collector didn't keep the output written before its shell exited")
+	}
+}
+
+func containsFileWith(files []string, text string) bool {
+	for _, f := range files {
+		if data, err := os.ReadFile(f); err == nil && strings.Contains(string(data), text) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func TestManyTerminalsWithFIFOsAtOnce(t *testing.T) {
+	t.Parallel()
+
+	const shells = 8
+
+	fake := spec.Fake(t)
+	env := spec.ActionsEnv(t, fake)
+
+	var wg sync.WaitGroup
+
+	for i := range shells {
+		wg.Go(func() {
+			res := spec.Shell(t, spec.Options{Env: env}, fmt.Sprintf(`
+				checkmuxer begin --fifo same
+				for n in 1 2 3; do echo "shell-%[1]d out $n"; echo "shell-%[1]d err $n" >&2; done \
+					>"$(checkmuxer fifo same stdout)" 2>"$(checkmuxer fifo same stderr)"
+				checkmuxer end same %[2]d
+			`, i, i%2))
+			if res.TimedOut {
+				t.Errorf("shell %d timed out: %+v", i, res)
+			}
+		})
+	}
+
+	wg.Wait()
+
+	runs := fake.CheckRuns()
+	if len(runs) != shells {
+		t.Fatalf("check runs = %d, want %d", len(runs), shells)
+	}
+
+	shellOf := regexp.MustCompile(`shell-(\d+) (?:out|err) \d`)
+
+	for _, run := range runs {
+		owners := map[string]bool{}
+		for _, m := range shellOf.FindAllStringSubmatch(run.Output.Text, -1) {
+			owners[m[1]] = true
+		}
+
+		if len(owners) != 1 || len(shellOf.FindAllString(run.Output.Text, -1)) != 6 {
+			t.Errorf("check run %d holds output of shells %v: %q", run.ID, owners, run.Output.Text)
+		}
+
+		if run.Status != "completed" || run.Updates != 1 {
+			t.Errorf("check run %d: %s after %d updates", run.ID, run.Status, run.Updates)
+		}
+	}
+}

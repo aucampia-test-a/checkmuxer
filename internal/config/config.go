@@ -1,0 +1,241 @@
+// Package config reads checkmuxer's settings from the environment into one
+// struct, as docs/reporting.md lists them.
+package config
+
+import (
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const (
+	defaultAPIURL    = "https://api.github.com"
+	defaultServerURL = "https://github.com"
+	localStateDir    = ".cache/checkmuxer"
+	localJobDir      = "local"
+)
+
+// CredentialKind says which credential reporting uses.
+type CredentialKind int
+
+// The credentials, in the order Credential prefers them after none.
+const (
+	CredentialNone CredentialKind = iota
+	CredentialCheckmuxerToken
+	CredentialApp
+	CredentialGitHubToken
+)
+
+func (k CredentialKind) String() string {
+	switch k {
+	case CredentialCheckmuxerToken:
+		return "CHECKMUXER_TOKEN"
+	case CredentialApp:
+		return "GitHub App"
+	case CredentialGitHubToken:
+		return "GITHUB_TOKEN"
+	default:
+		return "none"
+	}
+}
+
+// Config holds everything checkmuxer reads from the environment.
+type Config struct {
+	Actions bool
+
+	CheckmuxerToken  string
+	AppClientID      string
+	AppPrivateKey    string
+	GitHubToken      string
+	Repository       string
+	APIURL           string
+	ServerURL        string
+	RunID            string
+	RunAttempt       string
+	Job              string
+	Ref              string
+	HeadSHA          string
+	RunnerTemp       string
+	StepSummary      string
+	Workspace        string
+	StateDirOverride string
+	Scope            string
+	DryRun           bool
+}
+
+// Load reads the config through lookup, which is os.LookupEnv outside tests.
+// It never fails: a value it can't use is left out, and a warning says why,
+// since a bad setting must not fail the job.
+func Load(lookup func(string) (string, bool)) (Config, []string) {
+	get := func(name string) string {
+		v, _ := lookup(name)
+		return strings.TrimSpace(v)
+	}
+
+	var warnings []string
+
+	cfg := Config{
+		Actions:          get("GITHUB_ACTIONS") == "true",
+		CheckmuxerToken:  get("CHECKMUXER_TOKEN"),
+		AppClientID:      get("CHECKMUXER_APP_CLIENT_ID"),
+		AppPrivateKey:    get("CHECKMUXER_APP_PRIVATE_KEY"),
+		GitHubToken:      get("GITHUB_TOKEN"),
+		Repository:       get("GITHUB_REPOSITORY"),
+		APIURL:           strings.TrimRight(orDefault(get("GITHUB_API_URL"), defaultAPIURL), "/"),
+		ServerURL:        strings.TrimRight(orDefault(get("GITHUB_SERVER_URL"), defaultServerURL), "/"),
+		RunID:            get("GITHUB_RUN_ID"),
+		RunAttempt:       get("GITHUB_RUN_ATTEMPT"),
+		Job:              get("GITHUB_JOB"),
+		Ref:              get("GITHUB_REF"),
+		HeadSHA:          get("CHECKMUXER_HEAD_SHA"),
+		RunnerTemp:       get("RUNNER_TEMP"),
+		StepSummary:      get("GITHUB_STEP_SUMMARY"),
+		Workspace:        get("GITHUB_WORKSPACE"),
+		StateDirOverride: get("CHECKMUXER_STATE_DIR"),
+		Scope:            get("CHECKMUXER_SCOPE"),
+	}
+
+	if cfg.Repository != "" && !validRepository(cfg.Repository) {
+		warnings = append(warnings, fmt.Sprintf("GITHUB_REPOSITORY %q isn't OWNER/NAME; reporting is off", cfg.Repository))
+		cfg.Repository = ""
+	}
+
+	if (cfg.AppClientID == "") != (cfg.AppPrivateKey == "") {
+		warnings = append(warnings, "only one of CHECKMUXER_APP_CLIENT_ID and CHECKMUXER_APP_PRIVATE_KEY is set; the GitHub App isn't used")
+		cfg.AppClientID, cfg.AppPrivateKey = "", ""
+	}
+
+	dryRun, ok := parseBool(get("CHECKMUXER_DRY_RUN"))
+	if !ok {
+		// An unreadable value errs towards making no API calls.
+		warnings = append(warnings, fmt.Sprintf("CHECKMUXER_DRY_RUN %q isn't a boolean; taking it as true", get("CHECKMUXER_DRY_RUN")))
+		dryRun = true
+	}
+
+	cfg.DryRun = dryRun
+
+	return cfg, warnings
+}
+
+// Credential is the credential reporting uses: CHECKMUXER_TOKEN, then the
+// GitHub App, then GITHUB_TOKEN.
+func (c Config) Credential() CredentialKind {
+	switch {
+	case c.CheckmuxerToken != "":
+		return CredentialCheckmuxerToken
+	case c.AppClientID != "" && c.AppPrivateKey != "":
+		return CredentialApp
+	case c.GitHubToken != "":
+		return CredentialGitHubToken
+	default:
+		return CredentialNone
+	}
+}
+
+// ReportingEnabled says whether checkmuxer reports at all. Without it every
+// command passes through and keeps no state.
+func (c Config) ReportingEnabled() bool {
+	return c.Actions && c.Repository != "" && c.HeadSHA != "" &&
+		(c.DryRun || c.Credential() != CredentialNone)
+}
+
+// Owner is GITHUB_REPOSITORY's owner.
+func (c Config) Owner() string {
+	owner, _, _ := strings.Cut(c.Repository, "/")
+	return owner
+}
+
+// Name is GITHUB_REPOSITORY's repository name.
+func (c Config) Name() string {
+	_, name, _ := strings.Cut(c.Repository, "/")
+	return name
+}
+
+// SARIFRef is the ref code scanning takes with the head sha: on a pull
+// request GITHUB_REF is the merge ref, which code scanning rejects with the
+// head sha, so it becomes the head ref, as github/codeql-action does.
+func (c Config) SARIFRef() string {
+	if strings.HasPrefix(c.Ref, "refs/pull/") && strings.HasSuffix(c.Ref, "/merge") {
+		return strings.TrimSuffix(c.Ref, "/merge") + "/head"
+	}
+
+	return c.Ref
+}
+
+// DetailsURL links a check run to the workflow run, or is empty.
+func (c Config) DetailsURL() string {
+	if c.Repository == "" || c.RunID == "" {
+		return ""
+	}
+
+	u := c.ServerURL + "/" + c.Repository + "/actions/runs/" + c.RunID
+	if c.RunAttempt != "" {
+		u += "/attempts/" + c.RunAttempt
+	}
+
+	return u
+}
+
+// StateDir is the state directory: CHECKMUXER_STATE_DIR, else RUNNER_TEMP's
+// under Actions, else .cache/checkmuxer.
+func (c Config) StateDir() string {
+	switch {
+	case c.StateDirOverride != "":
+		return c.StateDirOverride
+	case c.Actions && c.RunnerTemp != "":
+		return filepath.Join(c.RunnerTemp, "checkmuxer")
+	default:
+		return localStateDir
+	}
+}
+
+// JobDir is this job's directory in the state directory.
+func (c Config) JobDir() string {
+	name := localJobDir
+	if c.Actions && c.RunID != "" {
+		name = sanitize(c.RunID + "-" + orDefault(c.RunAttempt, "1") + "-" + orDefault(c.Job, "job"))
+	}
+
+	return filepath.Join(c.StateDir(), name)
+}
+
+func validRepository(s string) bool {
+	owner, name, ok := strings.Cut(s, "/")
+	return ok && owner != "" && name != "" && !strings.Contains(name, "/")
+}
+
+func parseBool(s string) (bool, bool) {
+	switch strings.ToLower(s) {
+	case "", "0", "false", "no", "off":
+		return false, true
+	case "1", "true", "yes", "on":
+		return true, true
+	}
+
+	if b, err := strconv.ParseBool(s); err == nil {
+		return b, true
+	}
+
+	return false, false
+}
+
+func orDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+
+	return v
+}
+
+// sanitize keeps a path component to characters safe in any file system.
+func sanitize(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			return r
+		default:
+			return '_'
+		}
+	}, s)
+}

@@ -1,0 +1,157 @@
+resource "github_repository" "checkmuxer" {
+  name        = "checkmuxer"
+  description = "Splits one monolithic CI job into fine-grained GitHub checks."
+  visibility  = "public"
+
+  has_issues      = true
+  has_discussions = false
+  has_projects    = false
+  has_wiki        = false
+
+  allow_merge_commit = false
+  allow_squash_merge = true
+  # "Pull request title and description" in the settings UI.
+  squash_merge_commit_title   = "PR_TITLE"
+  squash_merge_commit_message = "PR_BODY"
+  allow_rebase_merge          = false
+  allow_auto_merge            = true
+  delete_branch_on_merge      = true
+
+  # Free on public repositories. Non-provider patterns and AI detection need
+  # GitHub Secret Protection, so they stay off (see README.md).
+  security_and_analysis {
+    secret_scanning {
+      status = "enabled"
+    }
+    secret_scanning_push_protection {
+      status = "enabled"
+    }
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "github_repository_vulnerability_alerts" "checkmuxer" {
+  repository = github_repository.checkmuxer.name
+  enabled    = true
+}
+
+# The tfstate branch can be pushed before main, which makes GitHub take it
+# as the default. Needs main pushed, so the bootstrap's first apply leaves it
+# out (see README.md).
+resource "github_branch_default" "checkmuxer" {
+  repository = github_repository.checkmuxer.name
+  branch     = "main"
+}
+
+resource "github_repository_dependabot_security_updates" "checkmuxer" {
+  repository = github_repository.checkmuxer.name
+  enabled    = true
+
+  depends_on = [github_repository_vulnerability_alerts.checkmuxer]
+}
+
+resource "github_workflow_repository_permissions" "checkmuxer" {
+  repository                       = github_repository.checkmuxer.name
+  default_workflow_permissions     = "read"
+  can_approve_pull_request_reviews = false
+}
+
+resource "github_actions_repository_permissions" "checkmuxer" {
+  repository           = github_repository.checkmuxer.name
+  enabled              = true
+  allowed_actions      = "all"
+  sha_pinning_required = true
+}
+
+# The base repository roles' IDs, which rulesets take as bypass actors. The
+# provider's role data sources only work for organizations.
+locals {
+  repository_role_ids = {
+    maintain = 2
+    write    = 4
+    admin    = 5
+  }
+}
+
+data "github_app" "github_actions" {
+  slug = "github-actions"
+}
+
+# Needs main pushed, since a push to main has to come first (see README.md).
+resource "github_repository_ruleset" "main" {
+  name        = "main"
+  repository  = github_repository.checkmuxer.name
+  target      = "branch"
+  enforcement = "active"
+
+  conditions {
+    ref_name {
+      include = ["~DEFAULT_BRANCH"]
+      exclude = []
+    }
+  }
+
+  # The repository admin role, so the operator can still push directly.
+  bypass_actors {
+    actor_type  = "RepositoryRole"
+    actor_id    = local.repository_role_ids.admin
+    bypass_mode = "always"
+  }
+
+  rules {
+    deletion                = true
+    non_fast_forward        = true
+    required_linear_history = true
+    required_signatures     = true
+
+    # No approvals: the only maintainer can't approve their own PRs.
+    pull_request {
+      required_approving_review_count   = 0
+      required_review_thread_resolution = true
+      allowed_merge_methods             = ["squash"]
+    }
+
+    # The validate job's own check, which covers every check a PR runs.
+    # Pinned to GitHub Actions, so checkmuxer's App can't satisfy it.
+    required_status_checks {
+      strict_required_status_checks_policy = false
+      required_check {
+        context        = "validate"
+        integration_id = data.github_app.github_actions.id
+      }
+    }
+  }
+
+  depends_on = [github_branch_default.checkmuxer]
+}
+
+# Only admins can create, move or delete release tags, since the Go module
+# proxy keeps each version as it first saw it.
+resource "github_repository_ruleset" "release_tags" {
+  name        = "release tags"
+  repository  = github_repository.checkmuxer.name
+  target      = "tag"
+  enforcement = "active"
+
+  conditions {
+    ref_name {
+      include = ["refs/tags/v*"]
+      exclude = []
+    }
+  }
+
+  bypass_actors {
+    actor_type  = "RepositoryRole"
+    actor_id    = local.repository_role_ids.admin
+    bypass_mode = "always"
+  }
+
+  rules {
+    creation = true
+    update   = true
+    deletion = true
+  }
+}

@@ -1,0 +1,69 @@
+boilerplate:
+  - golang
+  - terraform
+tokens:
+  bpx-project-name: checkmuxer
+  bpx-github-owner: aucampia
+  bpx-description: 'Splits one monolithic CI job into fine-grained GitHub checks: it runs each step of a Taskfile, script or other runner as its own check run, uploads SARIF to code scanning, and closes out the checks a cancelled job leaves behind.'
+options:
+  docker: false
+ignore:
+  - path: main_test.go
+    reason: main.go only hands the process to internal/cli; the spec tests in tests/spec/ run the built binary.
+  - path: .github/workflows/validate.yml
+    item: jobs.validate.steps[[]Run validation].run
+    reason: CI runs validate with its checks in parallel and grouped, so checkmuxer reports each as a check run of its own.
+  - path: Taskfile.yml
+    item: task:validate
+    reason: validate also checks that the examples' committed reports are up to date, which only this project has, and like check runs its tasks in parallel with VALIDATE_PARALLEL=true, as CI does.
+  - path: Taskfile.yml
+    item: task:test
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:go:vet
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:golangci-lint
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:golangci-lint:fmt:check
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:govulncheck
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:codespell
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:shellcheck
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:shfmt:check
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:rumdl:check
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:lychee:check
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:yamlfmt:check
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:zizmor
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:actionlint
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:check
+    reason: CI runs the checks in parallel, with VALIDATE_PARALLEL=true, so a PR shows every failing check run rather than only the first.
+  - path: AGENTS.md
+    item: section:Commits
+    reason: Agents push validated commits here without asking.
+  - path: tasks/terraform.yml
+    item: tasks.terraform:check.cmds*
+    reason: checkmuxer reports its own CI, so this check runs under the CM vars, which do nothing outside GitHub Actions.
+  - path: Taskfile.yml
+    item: task:go:update:ranges
+    reason: checkmuxer also runs deadcode, which mise builds with the Go it had then, so it is reinstalled with govulncheck.

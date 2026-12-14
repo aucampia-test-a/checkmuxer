@@ -1,0 +1,28 @@
+# mise
+# vimdiff <(curl --silent https://raw.githubusercontent.com/github/gitignore/main/Global/mise.gitignore) .gitignore
+.mise.*.local.toml
+.mise.local.toml
+mise.*.local.toml
+mise.local.toml
+**/.mise/*.local.toml
+**/mise/*.local.toml
+**/mise/conf.d/*.local.toml
+mise.local.lock
+mise.*.local.lock
+# mise.lock points at the lock files of pipx tools in .mise/locks/, which
+# are kept.
+/.mise/*
+!/.mise/locks/
+
+# rumdl
+.rumdl_cache/
+
+# Go
+# vimdiff <(curl --silent https://raw.githubusercontent.com/github/gitignore/main/Go.gitignore) .gitignore
+# go build without -o writes the binary here.
+/checkmuxer
+
+# checkmuxer state and binaries built for local runs
+.cache/
+# go-task's checksums for sources:, as in tasks/examples.yml.
+.task/

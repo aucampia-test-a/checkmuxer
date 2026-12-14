@@ -1,0 +1,12 @@
+[global]
+extend-enable = ["MD080", "MD083", "MD084", "MD087"]
+exclude = [".git"]
+respect-gitignore = true
+
+[MD013]
+line_length = 80
+code_blocks = false
+code_spans = false
+tables = false
+headings = false
+reflow = true

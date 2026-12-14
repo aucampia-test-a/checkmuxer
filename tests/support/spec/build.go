@@ -1,0 +1,94 @@
+// Package spec sets up and drives checkmuxer for the spec tests: it builds
+// the binary, starts the fake GitHub API, gives checkmuxer a GitHub Actions
+// environment, runs it and the tools it is used with, and reads the
+// examples from docs/usage.md. Assertions stay in the spec tests.
+package spec
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+)
+
+//nolint:gochecknoglobals // Set once by TestMain for every spec test.
+var binary, repoRoot string
+
+//nolint:gochecknoglobals // Once per test process.
+var sourcesRead sync.Once
+
+// Build builds checkmuxer into a temporary directory, for TestMain, and
+// returns a function that removes it.
+func Build() (func(), error) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return nil, errors.New("can't find the spec helpers' source")
+	}
+
+	repoRoot = filepath.Join(filepath.Dir(file), "..", "..", "..")
+
+	dir, err := os.MkdirTemp("", "checkmuxer-spec-")
+	if err != nil {
+		return nil, err
+	}
+
+	binary = filepath.Join(dir, "checkmuxer")
+
+	// Not with -race even when the tests are: a race-built checkmuxer starts
+	// so slowly that the spec tests, which run it hundreds of times, take
+	// minutes in CI.
+	cmd := exec.CommandContext(context.Background(), "go", "build", "-o", binary, ".")
+	cmd.Dir = repoRoot
+
+	if output, err := cmd.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(dir)
+
+		return nil, fmt.Errorf("go build: %w\n%s", err, output)
+	}
+
+	return func() { _ = os.RemoveAll(dir) }, nil
+}
+
+// readSources reads the Go sources the binaries are built from, once, from
+// within a test. go test keys a cached result on the files a test opens, not
+// those the go build in TestMain reads, so without this a change to
+// internal/cli would leave a stale cached pass.
+func readSources(t *testing.T) {
+	t.Helper()
+
+	sourcesRead.Do(func() {
+		if err := walkSources(repoRoot); err != nil {
+			t.Fatalf("reading the sources: %v", err)
+		}
+	})
+}
+
+func walkSources(root string) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		name := d.Name()
+		if d.IsDir() {
+			if path != root && (strings.HasPrefix(name, ".") || name == "tests" || name == "examples") {
+				return filepath.SkipDir
+			}
+
+			return nil
+		}
+
+		if strings.HasSuffix(name, ".go") || name == "go.mod" || name == "go.sum" {
+			_, err = os.ReadFile(path) //nolint:gosec // Paths from walking the repository.
+		}
+
+		return err
+	})
+}

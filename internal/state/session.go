@@ -1,0 +1,129 @@
+package state
+
+import (
+	"path/filepath"
+	"slices"
+	"time"
+)
+
+const sessionsDir = "sessions"
+
+// Session is a `begin` session, as replaying the journal gives it.
+type Session struct {
+	Key    string
+	Name   string
+	Scope  string
+	Opened time.Time
+	// Members is how many `begin`s have no `end` yet.
+	Members int
+	// ExitCodes are those `end` was given, nil for one that wasn't a number.
+	ExitCodes  []*int
+	Closing    bool
+	CheckRunID int64
+	Completed  bool
+	JobLog     string
+	FIFO       bool
+	// CollectorPID and CollectorHost are set once begin --fifo has started
+	// the collector.
+	CollectorPID     int
+	CollectorHost    string
+	CollectorStopped bool
+}
+
+// Open says the session can still be joined, left or written to.
+func (s *Session) Open() bool { return !s.Closing }
+
+// Sessions replays records into sessions, in the order they were opened.
+func Sessions(records []Record) []*Session {
+	byKey := map[string]*Session{}
+
+	var order []*Session
+
+	for _, r := range records {
+		if r.Event == EventOpened {
+			s := &Session{
+				Key: r.Key, Name: r.Name, Scope: r.Scope, Opened: r.At, Members: 1,
+				JobLog: r.JobLog, FIFO: r.FIFO,
+			}
+			byKey[r.Key] = s
+			order = append(order, s)
+
+			continue
+		}
+
+		s, ok := byKey[r.Key]
+		if !ok {
+			continue
+		}
+
+		switch r.Event {
+		case EventJoined:
+			s.Members++
+		case EventLeft:
+			s.Members--
+			s.ExitCodes = append(s.ExitCodes, r.ExitCode)
+		case EventClosing:
+			s.Closing = true
+		case EventCreated:
+			s.CheckRunID = r.CheckRunID
+		case EventCompleted:
+			s.Completed = true
+		case EventCollector:
+			s.CollectorPID, s.CollectorHost = r.PID, r.Host
+		case EventCollectorStopped:
+			s.CollectorStopped = true
+		}
+	}
+
+	return order
+}
+
+// FindOpen returns the newest open session with the name and scope, or nil.
+func FindOpen(records []Record, name, scope string) *Session {
+	sessions := Sessions(records)
+	for _, s := range slices.Backward(sessions) {
+		if s.Open() && s.Name == name && s.Scope == scope {
+			return s
+		}
+	}
+
+	return nil
+}
+
+// FindOpenElsewhere returns an open session with the name in another scope,
+// or nil.
+func FindOpenElsewhere(records []Record, name, scope string) *Session {
+	for _, s := range Sessions(records) {
+		if s.Open() && s.Name == name && s.Scope != scope {
+			return s
+		}
+	}
+
+	return nil
+}
+
+// SessionDir is the directory for a session's files.
+func (j Journal) SessionDir(key string) string {
+	return filepath.Join(j.Dir, sessionsDir, key)
+}
+
+// SessionFIFO is the path of a session's FIFO for stdout or stderr.
+func (j Journal) SessionFIFO(key, stream string) string {
+	return filepath.Join(j.SessionDir(key), stream)
+}
+
+// FindByKey returns the session with the key, or nil.
+func FindByKey(records []Record, key string) *Session {
+	for _, s := range Sessions(records) {
+		if s.Key == key {
+			return s
+		}
+	}
+
+	return nil
+}
+
+// SessionLog is the path of a session's captured output.
+func (j Journal) SessionLog(key string) string {
+	return filepath.Join(j.SessionDir(key), "log")
+}

@@ -1,0 +1,65 @@
+version: "2"
+
+linters:
+  # Start from every linter and switch off the ones that don't fit, so linters
+  # added in later golangci-lint releases are picked up automatically.
+  default: all
+
+  # Deprecated linters stay off, and so do abandoned ones: switch on only
+  # linters whose upstream is maintained.
+  disable:
+    - gomodguard # superseded by gomodguard_v2
+    - wsl # superseded by wsl_v5
+    - exhaustruct # superseded by exhaustruct_v5
+    - cyclop # complexity metrics are noise for a small CLI
+    - gocognit
+    - gocyclo
+    - maintidx
+    - nestif
+    - funlen
+    - depguard # import allowlist; useless without a configured list
+    - err113 # dynamic leaf errors are fine in a CLI
+    - exhaustive # switches with a default are deliberate
+    - exhaustruct_v5 # zero-value structs are idiomatic
+    - lll
+    - mnd
+    - nlreturn
+    - noinlineerr
+    - nonamedreturns
+    - varnamelen
+    - wsl_v5
+    - forbidigo # fmt.Fprint to the given writers is the CLI's output
+    - wrapcheck # os errors already name the path and operation
+    - errcheck # deferred Close and fmt.Fprint errors are not actionable here
+
+  settings:
+    gocritic:
+      enabled-checks:
+        - regexpSimplify
+    revive:
+      enable-default-rules: true
+      rules:
+        - name: unnecessary-format
+    tagliatelle:
+      case:
+        rules:
+          # GitHub's API, and the state journal, use snake_case.
+          json: snake
+
+  exclusions:
+    rules:
+      # Repeated literals in tests read better than constants.
+      - path: _test\.go
+        linters:
+          - goconst
+      # Tests read the files they wrote.
+      - path: _test\.go
+        linters:
+          - gosec
+        text: G304
+      # The spec helpers build and run checkmuxer, and read and copy the
+      # repository's own files.
+      - path: tests/support/spec/
+        linters:
+          - gosec
+        text: G204|G304|G703

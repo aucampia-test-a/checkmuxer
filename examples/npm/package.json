@@ -1,0 +1,14 @@
+{
+  "name": "checkmuxer-example",
+  "private": true,
+  "scripts": {
+    "validate": "./scripts/validate.sh",
+    "lint": "checkmuxer run -- ruff check .",
+    "typecheck": "checkmuxer run -- mypy src",
+    "test": "checkmuxer run --name test-unit -- pytest tests/unit && checkmuxer run --name test-integration -- pytest tests/integration",
+    "shellcheck": "checkmuxer run -- sh -c 'git ls-files \"*.sh\" | xargs shellcheck --severity=error'",
+    "docs": "./scripts/checks.sh docs",
+    "docs-fifo": "./scripts/checks.sh docs-fifo",
+    "docs-eval": "./scripts/checks.sh docs-eval"
+  }
+}

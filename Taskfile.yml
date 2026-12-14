@@ -1,0 +1,310 @@
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: '3'
+
+set: [errexit, nounset, pipefail]
+
+# The Terraform tasks, which keep their own names; see infra/tf/README.md.
+includes:
+  terraform:
+    taskfile: tasks/terraform.yml
+    flatten: true
+  # Runs the examples in examples/, as task example:go-task:gha:exec.
+  example:
+    taskfile: tasks/examples.yml
+
+vars:
+  # CI sets it to true, to run validate's checks in parallel, so every
+  # failing check is reported rather than only the first.
+  VALIDATE_PARALLEL: '{{.VALIDATE_PARALLEL | default "false"}}'
+  MISE_EXEC: '{{.MISE_EXEC | default "mise exec --"}}'
+  # Coding agents' names, which commits mustn't contain (agent-names:*).
+  AGENT_NAMES: claude|opencode|codex|copilot
+  GO: '{{.GO | default (print .MISE_EXEC " go")}}'
+  GOLANGCI_LINT: '{{.GOLANGCI_LINT | default (print .MISE_EXEC " golangci-lint")}}'
+  # Under GitHub Actions each check task reports as a check run named after
+  # the task, from the checkmuxer the workflow builds from this commit.
+  # Elsewhere the commands run as they are. See docs/usage.md.
+  CM: '{{if .GITHUB_ACTIONS}}checkmuxer run --name {{shellQuote .TASK}} --{{end}}'
+  # For tools that write SARIF to stdout under Actions, which checkmuxer turns
+  # into annotations.
+  CM_SARIF: '{{if .GITHUB_ACTIONS}}checkmuxer run --findings-format sarif --name {{shellQuote .TASK}} --{{end}}'
+  CM_BEGIN: '{{if .GITHUB_ACTIONS}}checkmuxer begin {{shellQuote .TASK}}{{end}}'
+  CM_TEE: '{{if .GITHUB_ACTIONS}}2>&1 | checkmuxer tee {{shellQuote .TASK}}{{end}}'
+  # Filters a list of paths down to those not marked linguist-generated in
+  # .gitattributes, so the linters and formatters leave generated files be.
+  NOT_GENERATED: >-
+    git check-attr --stdin linguist-generated | sed -n 's/: linguist-generated: \(unspecified\|unset\|false\)$//p'
+  # Drops files git still tracks but that were deleted and not yet staged,
+  # which the tools would fail on.
+  ON_DISK: >-
+    while IFS= read -r f; do if [ -e "$f" ]; then printf '%s\n' "$f"; fi; done
+  # --others picks up files not yet added to git, so new files are checked
+  # before their first commit.
+  MD_FILES:
+    sh: git ls-files --cached --others --exclude-standard -- '*.md' | {{.NOT_GENERATED}} | {{.ON_DISK}}
+  YAML_FILES:
+    sh: git ls-files --cached --others --exclude-standard -- '*.yml' '*.yaml' | {{.NOT_GENERATED}} | {{.ON_DISK}}
+  SH_FILES:
+    sh: git ls-files --cached --others --exclude-standard -- '*.sh' | {{.NOT_GENERATED}} | {{.ON_DISK}}
+  # Every file git doesn't ignore, so codespell skips ignored directories.
+  ALL_FILES:
+    sh: git ls-files --cached --others --exclude-standard | {{.NOT_GENERATED}} | {{.ON_DISK}}
+
+tasks:
+  default:
+    silent: true
+    cmds:
+      - task --list
+
+  configure:
+    desc: Install the pinned tools, the project's dependencies and the git hooks
+    cmds:
+      - mise install
+      - '{{.MISE_EXEC}} prek install --hook-type pre-commit --hook-type commit-msg --hook-type pre-push'
+
+  check:
+    desc: Run every static check without changing files, in parallel with VALIDATE_PARALLEL=true
+    vars:
+      CHECKS: >-
+        go:vet golangci-lint golangci-lint:fmt:check govulncheck deadcode codespell shellcheck shfmt:check rumdl:check lychee:check yamlfmt:check zizmor actionlint terraform:check
+      # Exactly one is non-empty, and an empty for var runs nothing.
+      CHECK_DEPS: '{{if eq .VALIDATE_PARALLEL "true"}}{{.CHECKS}}{{end}}'
+      CHECK_CMDS: '{{if eq .VALIDATE_PARALLEL "true"}}{{else}}{{.CHECKS}}{{end}}'
+    deps:
+      - for: {var: CHECK_DEPS}
+        task: '{{.ITEM}}'
+    cmds:
+      - for: {var: CHECK_CMDS}
+        task: '{{.ITEM}}'
+
+  fix:
+    desc: Apply the automatic fixes for what check reports
+    cmds:
+      - task: go:mod:tidy
+      - task: golangci-lint:fix
+      - task: terraform:fix
+      - task: shfmt:fix
+      - task: rumdl:fix
+      - task: yamlfmt:fix
+
+  test:
+    desc: Run the tests, with extra go test arguments after --
+    cmds:
+      - '{{.CM}} {{.GO}} test -race -shuffle=on {{.CLI_ARGS | default "./..."}}'
+
+  validate:
+    desc: Run check, then test, then check the examples' reports are up to date, all in parallel with VALIDATE_PARALLEL=true
+    vars:
+      TASKS: check test example:reports:check
+      # Exactly one is non-empty, and an empty for var runs nothing.
+      VALIDATE_DEPS: '{{if eq .VALIDATE_PARALLEL "true"}}{{.TASKS}}{{end}}'
+      VALIDATE_CMDS: '{{if eq .VALIDATE_PARALLEL "true"}}{{else}}{{.TASKS}}{{end}}'
+    deps:
+      - for: {var: VALIDATE_DEPS}
+        task: '{{.ITEM}}'
+    cmds:
+      - for: {var: VALIDATE_CMDS}
+        task: '{{.ITEM}}'
+
+  check:slow:
+    desc: Run the slow checks, which validate leaves out, such as checking external links
+    cmds:
+      - task: lychee:online
+
+  update:
+    desc: Raise the declared version ranges to the newest releases, then refresh the pins
+    cmds:
+      - task: update:ranges
+      - task: update:pins
+
+  update:ranges:
+    desc: Raise the declared version ranges to the newest releases
+    cmds:
+      - task: mise:update:ranges
+      - task: go:update:ranges
+
+  update:pins:
+    desc: Refresh the pinned versions to the newest the ranges allow
+    cmds:
+      - task: mise:update:pins
+      - task: go:update:pins
+
+  go:update:ranges:
+    desc: Raise the go line in go.mod to the minor version of the Go mise provides
+    vars:
+      GO_MINOR:
+        sh: '{{.GO}} env GOVERSION | sed -E ''s/^go([0-9]+\.[0-9]+).*/\1/'''
+    cmds:
+      - '{{.GO}} mod edit -go={{printf "%s.0" .GO_MINOR | q}}'
+      # mise builds govulncheck and deadcode with the Go it had then, and
+      # they fail to load a newer Go's packages when built with an older one.
+      - mise install --force 'go:golang.org/x/vuln/cmd/govulncheck' 'go:golang.org/x/tools/cmd/deadcode'
+
+  go:update:pins:
+    desc: Raise the Go dependencies to their newest minor and patch versions
+    cmds:
+      - '{{.GO}} get -u -t ./...'
+      - '{{.GO}} mod tidy'
+
+  build:
+    desc: Compile without installing
+    cmds:
+      - '{{.GO}} build -o /dev/null .'
+
+  go:vet:
+    desc: Run go vet
+    cmds:
+      - '{{.CM}} {{.GO}} vet ./...'
+
+  go:mod:tidy:
+    desc: Tidy go.mod and go.sum
+    cmds:
+      - '{{.GO}} mod tidy'
+
+  golangci-lint:
+    desc: Lint Go code
+    cmds:
+      - '{{.CM_SARIF}} {{.GOLANGCI_LINT}} run {{if .GITHUB_ACTIONS}}--output.sarif.path=stdout --output.text.path=stderr --show-stats=false {{end}}./...'
+
+  golangci-lint:fix:
+    desc: Apply lint autofixes and format Go code
+    cmds:
+      - '{{.GOLANGCI_LINT}} run --fix ./...'
+      - '{{.GOLANGCI_LINT}} fmt ./...'
+
+  golangci-lint:fmt:check:
+    desc: Check Go formatting
+    cmds:
+      - '{{.CM}} {{.GOLANGCI_LINT}} fmt --diff'
+
+  govulncheck:
+    desc: Scan for vulnerable dependencies
+    cmds:
+      - '{{.CM}} {{.MISE_EXEC}} govulncheck ./...'
+
+  deadcode:
+    desc: Check for functions nothing calls, tests included
+    cmds:
+      # deadcode exits 0 when it finds some.
+      - >-
+        {{.CM}} sh -c 'out=$({{.MISE_EXEC}} deadcode -test ./...) || exit;
+        [ -z "$out" ] || { printf "%s\n" "$out" >&2; exit 1; }'
+
+  mise:update:ranges:
+    desc: Raise the tool versions in .mise.toml to the newest releases, and lock them
+    cmds:
+      - mise upgrade --bump --no-global
+
+  mise:update:pins:
+    desc: Refresh mise.lock to the newest versions .mise.toml allows
+    cmds:
+      - mise lock --bump
+
+  agent-names:commit-msg:
+    desc: Refuse a commit message, the file given after --, that names a coding agent; prek's commit-msg hook runs it
+    env:
+      AGENT_NAMES: '{{.AGENT_NAMES}}'
+    cmds:
+      - |
+        if grep -v '^#' {{.CLI_ARGS}} | grep -Eqi "$AGENT_NAMES"; then
+          echo "the commit message names a coding agent ($AGENT_NAMES); remove it" >&2
+          exit 1
+        fi
+
+  agent-names:push:
+    desc: Refuse a push whose commits name a coding agent in their message, author or committer; prek's pre-push hook runs it
+    env:
+      AGENT_NAMES: '{{.AGENT_NAMES}}'
+    cmds:
+      # prek gives the pushed range in PRE_COMMIT_FROM_REF and
+      # PRE_COMMIT_TO_REF; a new branch has no FROM_REF, so its range is
+      # what no remote branch has yet, and a deletion has no TO_REF.
+      - |
+        [ -n "${PRE_COMMIT_TO_REF:-}" ] || exit 0
+        if [ -n "${PRE_COMMIT_FROM_REF:-}" ]; then
+          range="$PRE_COMMIT_FROM_REF..$PRE_COMMIT_TO_REF"
+        else
+          range="$PRE_COMMIT_TO_REF --not --remotes=${PRE_COMMIT_REMOTE_NAME:-origin}"
+        fi
+        bad=$(
+          for field in --grep --author --committer; do
+            git log -i -E "$field=$AGENT_NAMES" --format='%h %s' $range
+          done | sort -u
+        )
+        if [ -n "$bad" ]; then
+          echo "commits being pushed name a coding agent ($AGENT_NAMES); refusing:" >&2
+          echo "$bad" >&2
+          exit 1
+        fi
+  codespell:
+    desc: Check spelling in the paths given after --, or the whole repository
+    cmds:
+      - '{{.CM}} {{.MISE_EXEC}} codespell {{.CLI_ARGS | default (.ALL_FILES | catLines)}}'
+
+  shellcheck:
+    desc: Lint shell scripts, given after -- or all of them
+    cmds:
+      # With no files it would fail or read stdin, so it is skipped.
+      - '{{if or .CLI_ARGS .SH_FILES}}{{.CM}} {{.MISE_EXEC}} shellcheck {{.CLI_ARGS | default (.SH_FILES | catLines)}}{{end}}'
+
+  shfmt:check:
+    desc: Check shell script formatting, given after -- or all of them
+    cmds:
+      # With no files it would fail or read stdin, so it is skipped.
+      - '{{if or .CLI_ARGS .SH_FILES}}{{.CM}} {{.MISE_EXEC}} shfmt --diff --indent 4 {{.CLI_ARGS | default (.SH_FILES | catLines)}}{{end}}'
+
+  shfmt:fix:
+    desc: Format shell scripts, given after -- or all of them
+    cmds:
+      # With no files it would fail or read stdin, so it is skipped.
+      - '{{if or .CLI_ARGS .SH_FILES}}{{.MISE_EXEC}} shfmt --write --indent 4 {{.CLI_ARGS | default (.SH_FILES | catLines)}}{{end}}'
+
+  rumdl:check:
+    desc: Lint and check formatting of Markdown, given after -- or all of it
+    vars:
+      FILES: '{{.CLI_ARGS | default (.MD_FILES | catLines)}}'
+    cmds:
+      - '{{.CM_BEGIN}}'
+      - defer: '{{if .GITHUB_ACTIONS}}checkmuxer end {{shellQuote .TASK}} {{.EXIT_CODE | default 0}}{{end}}'
+      - '{{.MISE_EXEC}} rumdl check {{.FILES}} {{.CM_TEE}}'
+      - '{{.MISE_EXEC}} rumdl fmt --check {{.FILES}} {{.CM_TEE}}'
+
+  rumdl:fix:
+    desc: Format and fix Markdown, given after -- or all of it
+    vars:
+      FILES: '{{.CLI_ARGS | default (.MD_FILES | catLines)}}'
+    cmds:
+      - '{{.MISE_EXEC}} rumdl fmt {{.FILES}}'
+      - '{{.MISE_EXEC}} rumdl check --fix {{.FILES}}'
+
+  lychee:check:
+    desc: Check the links within the repository in Markdown, given after -- or all of it
+    cmds:
+      - '{{.CM}} {{.MISE_EXEC}} lychee --offline --include-fragments --no-progress {{.CLI_ARGS | default (.MD_FILES | catLines)}}'
+
+  lychee:online:
+    desc: Check every link in Markdown, external ones too, given after -- or all of it
+    cmds:
+      - '{{.MISE_EXEC}} lychee --no-progress {{.CLI_ARGS | default (.MD_FILES | catLines)}}'
+
+  yamlfmt:check:
+    desc: Check YAML formatting, given after -- or all of it
+    cmds:
+      - '{{.CM}} {{.MISE_EXEC}} yamlfmt -lint {{.CLI_ARGS | default (.YAML_FILES | catLines)}}'
+
+  yamlfmt:fix:
+    desc: Format YAML, given after -- or all of it
+    cmds:
+      - '{{.MISE_EXEC}} yamlfmt {{.CLI_ARGS | default (.YAML_FILES | catLines)}}'
+
+  zizmor:
+    desc: Audit the GitHub Actions workflows for security issues
+    cmds:
+      # zizmor rejects GH_TOKEN and friends when they are set but empty, and
+      # --offline never needs them.
+      - '{{.CM_SARIF}} env -u GH_TOKEN -u GITHUB_TOKEN -u ZIZMOR_GITHUB_TOKEN {{.MISE_EXEC}} zizmor {{if .GITHUB_ACTIONS}}--format sarif {{end}}--persona pedantic --offline .github/workflows'
+
+  actionlint:
+    desc: Lint the GitHub Actions workflows
+    cmds:
+      - '{{.CM}} {{.MISE_EXEC}} actionlint'

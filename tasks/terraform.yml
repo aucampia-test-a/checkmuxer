@@ -1,0 +1,98 @@
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: '3'
+
+# Included from Taskfile.yml with flatten: true, so these tasks keep their
+# names, and run from the repository's root. See infra/tf/README.md.
+
+vars:
+  TF_DIR: infra/tf
+  # The state is terraform.tfstate in TF_DIR, on the orphaned TF_STATE_REF
+  # branch of this repository.
+  TF_STATE_REPOSITORY: '{{.TF_STATE_REPOSITORY | default "https://github.com/aucampia/checkmuxer.git"}}'
+  TF_STATE_REF: tfstate
+
+tasks:
+  terraform:check:
+    desc: Check Terraform formatting and validity, without a backend
+    dir: '{{.TF_DIR}}'
+    # Kept apart from the data directory tf uses, whose backend settings
+    # would otherwise make init -backend=false load the state.
+    env:
+      TF_DATA_DIR: .terraform/validate
+    cmds:
+      - '{{.CM_BEGIN}}'
+      - defer: '{{if .GITHUB_ACTIONS}}checkmuxer end {{shellQuote .TASK}} {{.EXIT_CODE | default 0}}{{end}}'
+      - '{{.MISE_EXEC}} terraform fmt -check -diff -recursive {{.CM_TEE}}'
+      - '{{.MISE_EXEC}} terraform init -backend=false -input=false {{.CM_TEE}}'
+      - '{{.MISE_EXEC}} terraform validate {{.CM_TEE}}'
+
+  terraform:fix:
+    desc: Format Terraform
+    dir: '{{.TF_DIR}}'
+    cmds:
+      - '{{.MISE_EXEC}} terraform fmt -recursive'
+
+  tf:
+    desc: Run terraform in infra/tf with its state in git, as in GITHUB_TOKEN="$(gh auth token)" task tf -- plan
+    interactive: true
+    dir: '{{.TF_DIR}}'
+    preconditions:
+      - sh: test -n "${GITHUB_TOKEN:-}"
+        msg: needs GITHUB_TOKEN, as in GITHUB_TOKEN="$(gh auth token)"
+    env:
+      # GitHub takes any username with a token, but terraform-backend-git
+      # needs one.
+      GIT_USERNAME: '{{.GIT_USERNAME | default "aucampia"}}'
+    vars:
+      # terraform-backend-git 0.1.12 authors its commits as the local user at
+      # the local host name, so on Linux it runs as root in a user namespace
+      # with a host name of its own. See infra/tf/README.md.
+      TF_IDENTITY_WRAPPER: >-
+        {{if eq OS "linux"}}unshare --user --map-root-user --uts
+        sh -c 'hostname terraform-backend-git && exec "$@"' sh{{end}}
+    cmds:
+      # terraform-backend-git 0.1.12 ignores terraform-backend-git.hcl, since
+      # viper 1.20 dropped HCL, so its settings go in as flags.
+      - '{{.MISE_EXEC}} {{.TF_IDENTITY_WRAPPER}} terraform-backend-git git --repository {{.TF_STATE_REPOSITORY | q}} --ref {{.TF_STATE_REF | q}} --state {{print .TF_DIR "/terraform.tfstate" | q}} terraform {{.CLI_ARGS}}'
+
+  tf:bootstrap:
+    desc: Create the GitHub repository with local state, before it has a tfstate branch; see infra/tf/README.md
+    interactive: true
+    dir: '{{.TF_DIR}}'
+    # A data directory of its own, so tf's backend settings in .terraform
+    # don't apply and the state stays local.
+    env:
+      TF_DATA_DIR: .terraform/bootstrap
+    preconditions:
+      - sh: test -n "${GITHUB_TOKEN:-}"
+        msg: needs GITHUB_TOKEN, as in GITHUB_TOKEN="$(gh auth token)"
+      - sh: '! ls terraform.tfstate* >/dev/null 2>&1'
+        msg: '{{.TF_DIR}} already has local state; move it away to start from empty state'
+    cmds:
+      - '{{.MISE_EXEC}} terraform init -input=false'
+      # Only the repository: the rest needs main pushed first.
+      - '{{.MISE_EXEC}} terraform apply -target=github_repository.checkmuxer'
+
+  tf:migrate-state:
+    desc: Move tf:bootstrap's local state to the tfstate branch, apply the rest, and delete the local state once nothing is left to change
+    interactive: true
+    dir: '{{.TF_DIR}}'
+    preconditions:
+      - sh: test -n "${GITHUB_TOKEN:-}"
+        msg: needs GITHUB_TOKEN, as in GITHUB_TOKEN="$(gh auth token)"
+      - sh: test -f terraform.tfstate
+        msg: no local state in {{.TF_DIR}} to migrate; run tf:bootstrap first
+    cmds:
+      # Drops only tf's record of its last backend, so init takes the local
+      # state as the one to migrate rather than a stale tfstate branch.
+      - rm -fv .terraform/terraform.tfstate
+      - task: tf
+        vars: {CLI_ARGS: init -migrate-state -force-copy}
+      - task: tf
+        vars: {CLI_ARGS: apply}
+      # Exits 2 when something is left to change, which stops here and keeps
+      # the local state.
+      - task: tf
+        vars: {CLI_ARGS: plan -detailed-exitcode}
+      - rm -fv terraform.tfstate terraform.tfstate.backup
+      - rm -rfv .terraform/bootstrap

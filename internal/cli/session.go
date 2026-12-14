@@ -1,0 +1,387 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aucampia/checkmuxer/internal/capture"
+	"github.com/aucampia/checkmuxer/internal/checks"
+	"github.com/aucampia/checkmuxer/internal/config"
+	"github.com/aucampia/checkmuxer/internal/runner"
+	"github.com/aucampia/checkmuxer/internal/state"
+)
+
+// createdWait is how long the last `end` waits for the opening `begin` to
+// record its check run.
+const createdWait = 10 * time.Second
+
+// BeginCmd is `checkmuxer begin`.
+type BeginCmd struct {
+	FIFO   bool   `help:"Open a FIFO each for stdout and stderr, which fifo NAME prints, read by a collector in the background."   name:"fifo"`
+	Eval   bool   `help:"With --fifo, print shell code that redirects the rest of the script into the FIFOs and runs end on exit."`
+	JobLog string `default:"auto"                                                                                                  enum:"auto,live,at-end"      help:"With --fifo, when the output reaches the job log: live, as the collector reads it, or at-end, printed by end. auto is at-end under mise, which waits on a command's output, and live elsewhere." name:"job-log"`
+	Name   string `arg:""                                                                                                          help:"The check run's name."`
+}
+
+// TeeCmd is `checkmuxer tee`.
+type TeeCmd struct {
+	Name string `arg:"" help:"The check run's name."`
+}
+
+// EndCmd is `checkmuxer end`.
+type EndCmd struct {
+	Name     string `arg:"" help:"The check run's name."`
+	ExitCode string `arg:"" help:"The exit code of the commands since begin." name:"exit-code"`
+}
+
+// sessionContext is what begin and end share once reporting is on.
+type sessionContext struct {
+	cfg      config.Config
+	log      logger
+	reporter checks.Reporter
+	journal  state.Journal
+	scope    string
+	name     string
+}
+
+func newSessionContext(env *Env, name string) (*sessionContext, bool) {
+	cfg, log := loadConfig(env)
+	if !cfg.ReportingEnabled() {
+		return nil, false
+	}
+
+	reporter, err := newReporter(context.Background(), cfg, log)
+	if err != nil {
+		log.warning(fmt.Sprintf("%s: reporting is off: %v", name, err))
+		return nil, false
+	}
+
+	return &sessionContext{
+		cfg:      cfg,
+		log:      log,
+		reporter: reporter,
+		journal:  state.Journal{Dir: cfg.JobDir()},
+		scope:    state.CurrentScope(cfg.Scope).String(),
+		name:     name,
+	}, true
+}
+
+func (sc *sessionContext) warnf(format string, args ...any) {
+	sc.log.warning(sc.name + ": " + fmt.Sprintf(format, args...))
+}
+
+// locked runs f under the job's lock, with the journal as it stands.
+func (sc *sessionContext) locked(f func(records []state.Record) error) error {
+	unlock, err := sc.journal.Lock()
+	if err != nil {
+		return fmt.Errorf("could not take the lock: %w", err)
+	}
+	defer unlock()
+
+	records, errs := sc.journal.Read()
+	for _, e := range errs {
+		sc.warnf("%v", e)
+	}
+
+	return f(records)
+}
+
+// Run implements the command.
+func (c *BeginCmd) Run(env *Env) error {
+	if c.Eval && !c.FIFO {
+		return errors.New("begin: --eval needs --fifo")
+	}
+
+	sc, ok := newSessionContext(env, c.Name)
+	if !ok {
+		return nil
+	}
+
+	member := state.NewKey()
+
+	var opened *state.Record
+
+	var joined *state.Session
+
+	err := sc.locked(func(records []state.Record) error {
+		if s := state.FindOpen(records, c.Name, sc.scope); s != nil && !scopeStale(s.Scope) {
+			joined = s
+
+			return sc.journal.Append(state.Record{Event: state.EventJoined, Key: s.Key, Member: member})
+		}
+
+		opened = &state.Record{
+			Event: state.EventOpened, Key: state.NewKey(), At: time.Now().UTC(),
+			Name: c.Name, Scope: sc.scope, Member: member, FIFO: c.FIFO,
+		}
+		if c.FIFO {
+			opened.JobLog = c.jobLog(env)
+		}
+
+		return sc.journal.Append(*opened)
+	})
+	if err != nil {
+		sc.warnf("not reported: %v", err)
+		c.printEval(env, sc, nil)
+
+		return nil
+	}
+
+	if joined != nil {
+		if c.FIFO {
+			c.printEval(env, sc, sc.waitForCollector(joined.Key))
+		}
+
+		return nil
+	}
+
+	if err := os.MkdirAll(sc.journal.SessionDir(opened.Key), 0o700); err != nil {
+		sc.warnf("%v", err)
+	}
+
+	if c.FIFO {
+		if err := sc.startCollector(env, opened, c.Eval); err != nil {
+			sc.warnf("could not start collecting output, so it only goes to the job log: %v", err)
+		}
+
+		records, _ := sc.journal.Read()
+		c.printEval(env, sc, state.FindByKey(records, opened.Key))
+	}
+
+	id, err := sc.reporter.Create(context.Background(), checks.Start{
+		Name: c.Name, StartedAt: opened.At, DetailsURL: sc.cfg.DetailsURL(),
+	})
+	if err != nil {
+		sc.warnf("could not create the check run, so it isn't reported: %v", err)
+		return nil
+	}
+
+	if err := sc.journal.Append(state.Record{Event: state.EventCreated, Key: opened.Key, CheckRunID: id}); err != nil {
+		sc.warnf("could not write to the journal: %v", err)
+	}
+
+	return nil
+}
+
+func (c *BeginCmd) jobLog(env *Env) string {
+	switch c.JobLog {
+	case state.JobLogLive, state.JobLogAtEnd:
+		return c.JobLog
+	}
+
+	if v, ok := env.Lookup("MISE_TASK_NAME"); ok && v != "" {
+		return state.JobLogAtEnd
+	}
+
+	return state.JobLogLive
+}
+
+func scopeStale(scope string) bool {
+	s, ok := state.ParseScope(scope)
+	return ok && s.Stale()
+}
+
+// Run implements the command.
+func (c *TeeCmd) Run(env *Env) error {
+	cfg, log := loadConfig(env)
+	if !cfg.ReportingEnabled() {
+		_, _ = io.Copy(env.Stdout, env.Stdin)
+		return nil
+	}
+
+	journal := state.Journal{Dir: cfg.JobDir()}
+	scope := state.CurrentScope(cfg.Scope).String()
+	records, _ := journal.Read()
+
+	s := state.FindOpen(records, c.Name, scope)
+	if s == nil {
+		log.warning(c.Name + ": no open check run from begin, so this output only goes to the job log")
+		_, _ = io.Copy(env.Stdout, env.Stdin)
+
+		return nil
+	}
+
+	if err := capture.Tee(env.Stdin, env.Stdout, journal.SessionLog(s.Key)); err != nil {
+		log.warning(fmt.Sprintf("%s: could not keep the output for the check run: %v", c.Name, err))
+	}
+
+	return nil
+}
+
+// Run implements the command.
+func (c *EndCmd) Run(env *Env) error {
+	exitCode, parsed := parseExitCode(c.ExitCode)
+
+	sc, ok := newSessionContext(env, c.Name)
+	if !ok {
+		return nil
+	}
+
+	if !parsed {
+		sc.warnf("exit code %q isn't a number, so it counts as a failure", c.ExitCode)
+	}
+
+	var (
+		session *state.Session
+		last    bool
+	)
+
+	err := sc.locked(func(records []state.Record) error {
+		session = state.FindOpen(records, c.Name, sc.scope)
+		if session == nil {
+			if other := state.FindOpenElsewhere(records, c.Name, sc.scope); other != nil {
+				sc.warnf("no open check run from begin in this session, but there is one in another; " +
+					"set CHECKMUXER_SCOPE to the same value for begin and end if a tool runs them in different sessions")
+			} else {
+				sc.log.notice(c.Name + ": no open check run from begin, so there is nothing to end")
+			}
+
+			return nil
+		}
+
+		if err := sc.journal.Append(state.Record{
+			Event: state.EventLeft, Key: session.Key, Member: state.NewKey(), ExitCode: exitCode,
+		}); err != nil {
+			return err
+		}
+
+		if session.Members > 1 {
+			return nil
+		}
+
+		last = true
+
+		return sc.journal.Append(state.Record{Event: state.EventClosing, Key: session.Key})
+	})
+	if err != nil {
+		sc.warnf("not reported: %v", err)
+		return nil
+	}
+
+	if !last {
+		return nil
+	}
+
+	sc.finish(env, session.Key)
+
+	return nil
+}
+
+// finish stops the session's collector, prints its output when it was kept
+// for the end, and completes the check run once the opening begin has
+// recorded it.
+func (sc *sessionContext) finish(env *Env, key string) {
+	records, _ := sc.journal.Read()
+	if s := state.FindByKey(records, key); s != nil {
+		sc.stopCollector(s)
+
+		if s.FIFO && s.JobLog == state.JobLogAtEnd {
+			sc.printLog(env, key)
+		}
+	}
+
+	session := sc.waitFor(key, func(s *state.Session) bool { return s.CheckRunID != 0 })
+	if session == nil || session.CheckRunID == 0 {
+		sc.warnf("the check run was never created, so it isn't completed")
+		return
+	}
+
+	tail := runner.NewTail(tailLines, tailBytes)
+	if err := capture.ReadTail(sc.journal.SessionLog(key), 2*tailBytes, tail); err != nil {
+		sc.warnf("could not read the output: %v", err)
+	}
+
+	completed := time.Now().UTC()
+	duration := completed.Sub(session.Opened)
+	conclusion := checks.ConclusionOfParts(session.ExitCodes)
+	completion := checks.Completion{
+		Name:        session.Name,
+		Conclusion:  conclusion,
+		CompletedAt: completed,
+		Title:       session.Name + ": " + conclusion,
+		Summary:     sessionSummary(session.ExitCodes, duration),
+	}
+
+	if text := tail.String(); text != "" {
+		completion.Text = checks.CodeBlock(text)
+	}
+
+	detail := ""
+	if conclusion != checks.Success {
+		detail = exitCodesText(session.ExitCodes)
+	}
+
+	printResult(env, session.Name, conclusion, detail, duration)
+
+	if err := sc.reporter.Complete(context.Background(), session.CheckRunID, completion); err != nil {
+		sc.warnf("could not complete the check run: %v", err)
+		return
+	}
+
+	if err := sc.journal.Append(state.Record{
+		Event: state.EventCompleted, Key: key, CheckRunID: session.CheckRunID, Conclusion: conclusion,
+		DurationS: duration.Round(time.Millisecond).Seconds(),
+	}); err != nil {
+		sc.warnf("could not write to the journal: %v", err)
+	}
+}
+
+func (sc *sessionContext) printLog(env *Env, key string) {
+	f, err := os.Open(sc.journal.SessionLog(key))
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+
+	if err != nil {
+		sc.warnf("could not print the output: %v", err)
+		return
+	}
+	defer f.Close()
+
+	_, _ = io.Copy(env.Stdout, f)
+}
+
+func parseExitCode(s string) (*int, bool) {
+	code, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return nil, false
+	}
+
+	return &code, true
+}
+
+// exitCodesText is a session's exit codes, as in "exit code 2" or
+// "exit codes 0, 2".
+func exitCodesText(codes []*int) string {
+	texts := make([]string, len(codes))
+	for i, c := range codes {
+		if c == nil {
+			texts[i] = "not a number"
+		} else {
+			texts[i] = strconv.Itoa(*c)
+		}
+	}
+
+	if len(texts) == 1 {
+		return "exit code " + texts[0]
+	}
+
+	return "exit codes " + strings.Join(texts, ", ")
+}
+
+func sessionSummary(codes []*int, d time.Duration) string {
+	took := d.Round(time.Millisecond)
+	text := exitCodesText(codes)
+
+	if len(codes) == 1 {
+		return fmt.Sprintf("E%s after %s.", text[1:], took)
+	}
+
+	return fmt.Sprintf("E%s, from %d begin and end pairs, after %s.", text[1:], len(codes), took)
+}

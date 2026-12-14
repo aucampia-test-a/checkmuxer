@@ -1,0 +1,180 @@
+# State
+
+What checkmuxer keeps between its own processes, case by case, and how it
+stays correct when the same tasks run more than once at the same time, such
+as in two terminals, or as two parallel runs of one task within a job.
+
+Every checkmuxer command is a short-lived process, except the FIFO
+collector. Whatever one command has to tell a later one goes through the
+state directory. The design rests on four rules:
+
+- **No reporting, no state**: when reporting is off, which is the case
+  locally and on fork PRs, nothing is read or written. `run` runs the
+  command, `begin` and `end` do nothing, `tee` copies stdin to stdout,
+  `fifo` prints `/dev/stdout` or `/dev/stderr`, and `begin --fifo --eval`
+  prints nothing. Two terminals running the same tasks then share nothing,
+  so they can't get in each other's way.
+- **One journal, appended to**: everything that happens is a record in
+  `journal.jsonl`, written with one `write()` on a file opened with
+  `O_APPEND`, so parallel writers never interleave. State is what replaying
+  the journal gives. Records are never changed or removed.
+- **A lock for read-then-write**: where a command decides from the journal
+  and then appends, such as joining a session,
+  it holds an exclusive `flock` on the `lock` file. API calls are never made
+  while holding it.
+- **Never fail the job**: a state or API problem is logged in the job log,
+  and the command carries on unreported. The exit code is the wrapped
+  command's, or 0 for `begin`, `tee` and `end`.
+
+## Where state lives
+
+The state directory is `CHECKMUXER_STATE_DIR`. Under GitHub Actions it defaults
+to `${RUNNER_TEMP}/checkmuxer`, which the runner empties at the start and end of
+each job
+([variables](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)),
+so a self-hosted runner's reused workspace can't carry state from an earlier
+job. Outside Actions it defaults to `.cache/checkmuxer`. Within it, each job
+gets its own directory, `RUN_ID-RUN_ATTEMPT-JOB` from `GITHUB_RUN_ID`,
+`GITHUB_RUN_ATTEMPT` and `GITHUB_JOB`, or `local` outside Actions. All paths
+below are in that directory.
+
+When the runner runs inside a container, as signalsmith's
+`docker compose run devtools` does, `RUNNER_TEMP` isn't inside the container.
+`CHECKMUXER_STATE_DIR` is then set to a path both sides mount, such as one
+under the workspace, so `finalize` outside the container reads what `run`
+inside it wrote.
+
+- `journal.jsonl`: the records.
+- `lock`: the file `flock` is taken on.
+- `sessions/KEY/`: one directory per `begin` session, named by the
+  session's random key, never by the check name, so names need no escaping.
+  It holds `log`, the output `tee` and the collector append, and with
+  `--fifo` the `stdout` and `stderr` FIFOs.
+
+Every record carries `key`, a random id for the check run it's about, and
+`at`, a timestamp. Check run ids come from the API in a record of their own
+after the call, since the call happens outside the lock.
+
+## Cases
+
+**`run`**: appends `start` (`key`, `name`), creates the check run and
+appends `created` (`key`, `check_run_id`), runs the command, completes the
+check run and appends `completed` (`key`, `conclusion`, `exit_code`). All of
+this is keyed by its own random key and needs no lock. Two runs with the
+same name at once get a check run each.
+
+**`begin NAME`**: sessions are found by name and scope (see below). Under the
+lock, `begin` looks for an open session with the same name and scope. If
+there is one and it isn't stale, it appends `joined` (`key`, `member`), so
+the session now has one more member. Otherwise it appends `opened` (`key`,
+`name`, `scope`, `member`), and
+after the lock creates the check run, sets it to `in_progress` and appends
+`created`. `member` is a random id for this `begin`. `begin` exits 0 either
+way.
+
+**`tee NAME`**: finds the open session for its name and scope without the
+lock, appends what it reads to the session's `log`, a whole line per
+`write()` so tees in parallel don't split each other's lines, and copies it
+to stdout. With no open session it only copies, and says so once in the job
+log when reporting is on.
+
+**`end NAME EXIT_CODE`**: under the lock, finds the open session for its
+name and scope, and appends `left` (`key`, `member`, `exit_code`), where
+`member` is a random id for this `end`. When that leaves no
+members, it also appends `closing`, so no later `begin` joins. After the
+lock, the last `end` stops the collector if there is one, reads the tail of
+`log`, completes the check run, and appends `completed`. The conclusion
+covers every member: `failure` if any exit code is non-zero other than a
+signal, else `cancelled` if any is 129, 130 or 143, from SIGHUP, SIGINT or
+SIGTERM, else
+`success`. An `EXIT_CODE` that isn't a number counts as a failure, and
+says so. When the opening `begin` hasn't appended `created` yet, because it
+runs in parallel and is still creating the check run, the last `end` waits
+a few seconds for it, then reports nothing. With no open session it does
+nothing and says so.
+
+When the lock can't be taken, as on a filesystem without `flock`, `begin`
+and `end` say so in the job log and report nothing, like any other state
+problem.
+
+**`begin --fifo`**: the member that opens the session records `fifo` and
+`job_log` (`live` or `at-end`) in `opened`, makes the `stdout` and `stderr`
+FIFOs, starts the collector in a session of its own, so a terminal's Ctrl-C
+doesn't stop it, and appends `collector` (`key`, `pid`, `host`). Members
+that join reuse them, waiting a few seconds for `collector` when the
+opening `begin` runs in parallel. The collector opens both FIFOs for
+reading and writing, so it never sees end of file between writers, and
+appends what it reads to `log`, a whole line per `write()` for each
+stream. With `live` it also echoes each stream to the job log through the
+stdout and stderr `begin` was given, or both through stderr with `--eval`,
+whose stdout `$(...)` captures. With `at-end` it holds no pipe. When the
+last `end` signals it, it reads until the FIFOs are empty, which is
+everything, since each writer has closed its end by then, appends
+`collector_stopped` (`key`), and exits. The last `end` waits a few seconds
+for `collector_stopped`, and with `at-end` then prints `log` to its
+stdout. It also exits when its scope is gone (see below), so a job killed
+before `end` doesn't leave it running. The runner also kills leftover
+processes, but only at the end of the job, in its "Cleaning up orphan
+processes" step
+([`JobExtension.cs`](https://github.com/actions/runner/blob/main/src/Runner.Worker/JobExtension.cs)),
+and not inside a container.
+
+**`fifo NAME stdout|stderr`**: finds the open session for its name and
+scope and prints the FIFO's path. With none, or when its collector isn't
+running, it prints `/dev/stdout` or `/dev/stderr`, so the redirect still
+works and the output goes to the job log, rather than to a FIFO no one
+reads, where the writer would block.
+
+**`finalize`**: under the lock, stops any collector still running on this
+host and waits for its `collector_stopped`, so a session left open keeps the
+output written before the job ended. It then replays the journal. Every
+check run with `created` and no `completed`, from `run` or a
+session, is set to `cancelled`, with a session's output, and gets a
+`completed` record. Unless the journal already has `finalized`, it appends
+to `GITHUB_STEP_SUMMARY` a `## Checks` heading and one line per check run in
+the order they started, as in `- ✅ [lint](URL): success in 1.2s`, then
+appends `finalized`. Running `finalize` twice does nothing the second time.
+A check run it couldn't cancel shows as ⏳, and one never created as ➖. It
+logs every failure and exits 0, so it never changes the job's outcome.
+
+## Scope
+
+`run` needs no scope: it is one process from start to end. `begin`, `tee`,
+`fifo` and `end` are separate processes that find each other by the check
+name. A name alone would let two terminals running the same task end each
+other's checks, so a session is found by its name and its scope.
+
+The scope is the process's session id, from `getsid(0)`, together with the
+session leader's start time and the host name. In each runner tried,
+`begin`, the commands between, and `end` share one session id. The process
+group and the parent process don't hold still:
+
+- **go-task 3.54.0**: parent, process group and session all stay the same
+  across a task's `cmds:`.
+- **mise 2026.12.3**: a `run` list puts each command in its own process
+  group, and a multi-line `run` string runs its last command in place of the
+  shell, changing the parent. The session stays the same.
+- **GNU make 4.4.1** and **npm 12.2.3**: the parent changes between lines or
+  commands. The process group and session stay the same.
+
+Each terminal's shell leads a session of its own, so two terminals have
+different scopes. The leader's start time keeps a reused pid from matching,
+and the host name keeps two containers apart, whose session ids are often
+both small numbers from a pid namespace of their own.
+
+A session is stale when its scope's leader, on this host, no longer runs
+with that start time. Such a session can't be ended, so `begin` doesn't
+join it, and `finalize` cancels its check run.
+
+Two runs of the same check within one scope, such as a task run twice in
+parallel by one go-task, or `task x & task x` in one terminal, share a
+session rather than breaking: each `begin` joins, the check covers both, and
+fails if either fails. Giving each a distinct name, such as one that takes
+in the task's vars, keeps them apart.
+
+A tool that puts commands in a new session, with `setsid`, would split
+`begin` from `end`. `CHECKMUXER_SCOPE`, when set, replaces the session id
+for such a case. `end` without a session in its scope, when one with the
+same name is open in another scope, says so and names `CHECKMUXER_SCOPE`.
+`getsid` and start times need Linux or macOS, which are the platforms
+checkmuxer is built for.

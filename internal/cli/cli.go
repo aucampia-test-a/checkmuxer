@@ -1,0 +1,193 @@
+// Package cli is checkmuxer's command line.
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/alecthomas/kong"
+
+	"github.com/aucampia/checkmuxer/internal/colour"
+	"github.com/aucampia/checkmuxer/internal/config"
+)
+
+const description = "Splits one monolithic CI job into fine-grained GitHub checks."
+
+// Env is what a command gets from the process, so tests can give their own.
+type Env struct {
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+	Lookup func(string) (string, bool)
+	// Environ is the whole environment, for a command that hands it on.
+	Environ func() []string
+
+	// Out and Err paint text for stdout and stderr, once --color and the
+	// environment have decided whether each gets colour.
+	Out, Err colour.Painter
+}
+
+func (e *Env) environ() []string {
+	if e.Environ == nil {
+		return nil
+	}
+
+	return e.Environ()
+}
+
+// CLI is the command line.
+type CLI struct {
+	Color string `default:"auto" enum:"auto,always,never" help:"Colour the output: auto, on a terminal or under GitHub Actions unless NO_COLOR is set or FORCE_COLOR is; always; or never." placeholder:"auto|always|never"`
+
+	Run      RunCmd      `cmd:"" help:"Run a command as a check run."`
+	Begin    BeginCmd    `cmd:"" help:"Open the check run NAME, for the commands until end NAME."`
+	Tee      TeeCmd      `cmd:"" help:"Copy stdin to stdout and to the output of the open check run NAME."`
+	End      EndCmd      `cmd:"" help:"Complete the check run NAME, once every begin NAME has its end."`
+	Fifo     FifoCmd     `cmd:"" help:"Print the path of the FIFO for stdout or stderr of the check run NAME, from begin --fifo."`
+	Finalize FinalizeCmd `cmd:"" help:"At the end of the job, cancel the check runs it left open and write the step summary."`
+	GitHub   GitHubCmd   `cmd:"" help:"Set checkmuxer up on GitHub, or try it against a fake GitHub API, outside CI."             name:"github"`
+
+	Collect CollectCmd `cmd:"" hidden:""`
+}
+
+// exitCodeError carries an exit code out of a command without a message.
+type exitCodeError int
+
+func (e exitCodeError) Error() string { return fmt.Sprintf("exit code %d", int(e)) }
+
+// Main runs checkmuxer with args and returns its exit code.
+func Main(args []string, env Env) int {
+	var cli CLI
+
+	exitCode := -1
+
+	parser, err := kong.New(&cli,
+		kong.Name("checkmuxer"),
+		kong.Description(description),
+		kong.Writers(env.Stdout, env.Stderr),
+		kong.Exit(func(code int) { exitCode = code }),
+		kong.UsageOnError(),
+		kong.Bind(&env),
+	)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "checkmuxer: %v\n", err)
+		return 2
+	}
+
+	if namesAGroup(parser.Model.Node, args) {
+		// A command that has subcommands shows its help, rather than an error.
+		args = append(slices.Clone(args), "--help")
+	}
+
+	ctx, err := parser.Parse(args)
+	if exitCode >= 0 {
+		// --help, which kong has already printed.
+		return exitCode
+	}
+
+	if err != nil {
+		parser.Errorf("%s", err)
+		return 2
+	}
+
+	env.Out = colour.New(colour.Enabled(cli.Color, env.Stdout, env.Lookup))
+	env.Err = colour.New(colour.Enabled(cli.Color, env.Stderr, env.Lookup))
+
+	err = ctx.Run()
+
+	var code exitCodeError
+
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &code):
+		return int(code)
+	default:
+		fmt.Fprintf(env.Stderr, "%s %s\n", env.Err.Dim("checkmuxer:"), env.Err.Error(err.Error()))
+		return 1
+	}
+}
+
+// namesAGroup says whether args are only the names of commands down from
+// node, ending at one that has subcommands, such as none at all. A --color
+// among them is passed over.
+func namesAGroup(node *kong.Node, args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if strings.HasPrefix(arg, "--color=") {
+			continue
+		}
+
+		if arg == "--color" {
+			i++
+
+			continue
+		}
+
+		var next *kong.Node
+
+		for _, child := range node.Children {
+			if child.Type == kong.CommandNode && (child.Name == arg || slices.Contains(child.Aliases, arg)) {
+				next = child
+			}
+		}
+
+		if next == nil {
+			return false
+		}
+
+		node = next
+	}
+
+	return slices.ContainsFunc(node.Children, func(n *kong.Node) bool { return n.Type == kong.CommandNode })
+}
+
+// logger writes checkmuxer's own messages to stderr, as workflow commands
+// under GitHub Actions so they stand out in the job log.
+type logger struct {
+	w       io.Writer
+	actions bool
+	paint   colour.Painter
+}
+
+func newLogger(env *Env, cfg config.Config) logger {
+	return logger{w: env.Stderr, actions: cfg.Actions, paint: env.Err}
+}
+
+func (l logger) notice(msg string)  { l.write("notice", msg) }
+func (l logger) warning(msg string) { l.write("warning", msg) }
+
+// loadConfig reads the environment, logging what it had to leave out.
+func loadConfig(env *Env) (config.Config, logger) {
+	cfg, warnings := config.Load(env.Lookup)
+	log := newLogger(env, cfg)
+
+	for _, w := range warnings {
+		log.warning(w)
+	}
+
+	return cfg, log
+}
+
+// escapeCommand escapes a workflow command's message, as the Actions toolkit
+// does.
+func escapeCommand(msg string) string {
+	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(msg)
+}
+
+func (l logger) write(level, msg string) {
+	if l.actions {
+		fmt.Fprintf(l.w, "::%s::[checkmuxer] %s\n", level, escapeCommand(msg))
+		return
+	}
+
+	painted := l.paint.Notice(level)
+	if level == "warning" {
+		painted = l.paint.Warning(level)
+	}
+
+	fmt.Fprintf(l.w, "%s %s: %s\n", l.paint.Dim("checkmuxer:"), painted, msg)
+}

@@ -1,0 +1,13 @@
+--- a/src/main/java/com/example/greeter/Greeter.java
++++ b/src/main/java/com/example/greeter/Greeter.java
+@@ -21,6 +21,10 @@
+    * @param args the command line
+    */
+   public static void main(String[] args) {
++    try {
++      Integer.parseInt(args.length > 0 ? args[0] : "0");
++    } catch (NumberFormatException e) {
++    }
+     System.out.println(greet(args.length > 0 ? args[0] : "world"));
+   }
+ }

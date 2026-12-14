@@ -1,0 +1,161 @@
+package runner_test
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/aucampia/checkmuxer/internal/runner"
+)
+
+func run(t *testing.T, tail *runner.Tail, argv ...string) (runner.Result, string, string) {
+	t.Helper()
+
+	var stdout, stderr bytes.Buffer
+
+	res, err := runner.Run(t.Context(), argv, runner.Options{Stdout: &stdout, Stderr: &stderr, Tail: tail})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return res, stdout.String(), stderr.String()
+}
+
+func TestExitCodes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	notExecutable := filepath.Join(dir, "script")
+
+	if err := os.WriteFile(notExecutable, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		argv   []string
+		want   int
+		signal syscall.Signal
+	}{
+		{"success", []string{"true"}, 0, 0},
+		{"failure", []string{"sh", "-c", "exit 9"}, 9, 0},
+		{"killed by SIGTERM", []string{"sh", "-c", "kill -TERM $$"}, 128 + 15, syscall.SIGTERM},
+		{"killed by SIGKILL", []string{"sh", "-c", "kill -KILL $$"}, 128 + 9, syscall.SIGKILL},
+		{"not found", []string{"no-such-command-checkmuxer"}, runner.ExitNotFound, 0},
+		{"not executable", []string{notExecutable}, runner.ExitCannotExecute, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, tail := range []*runner.Tail{nil, runner.NewTail(10, 1000)} {
+				res, _, _ := run(t, tail, tt.argv...)
+				if res.ExitCode != tt.want || res.Signal != tt.signal {
+					t.Errorf("tail %v: result = %+v, want exit %d, signal %v", tail != nil, res, tt.want, tt.signal)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamsStayApartAndBothReachTheTail(t *testing.T) {
+	t.Parallel()
+
+	tail := runner.NewTail(10, 1000)
+
+	_, stdout, stderr := run(t, tail, "sh", "-c", "printf 'out1\\n'; printf 'err1\\n' >&2; printf 'out2'")
+
+	if stdout != "out1\nout2" || stderr != "err1\n" {
+		t.Errorf("stdout = %q, stderr = %q", stdout, stderr)
+	}
+
+	got := tail.String()
+	for _, want := range []string{"out1\n", "err1\n", "out2\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("tail = %q, want it to hold %q", got, want)
+		}
+	}
+}
+
+func TestStdinReachesTheCommand(t *testing.T) {
+	t.Parallel()
+
+	var stdout bytes.Buffer
+
+	_, err := runner.Run(t.Context(), []string{"cat"}, runner.Options{
+		Stdin: strings.NewReader("piped\n"), Stdout: &stdout, Stderr: io.Discard,
+	})
+	if err != nil || stdout.String() != "piped\n" {
+		t.Errorf("stdout = %q, err = %v", stdout.String(), err)
+	}
+}
+
+func TestTailKeepsTheLastLines(t *testing.T) {
+	t.Parallel()
+
+	tail := runner.NewTail(3, 1000)
+	w := tail.Writer()
+
+	for _, l := range []string{"1\n", "2\n", "3\n", "4\n", "5\n"} {
+		_, _ = w.Write([]byte(l))
+	}
+
+	if got, want := tail.String(), "... (earlier output left out) ...\n3\n4\n5\n"; got != want {
+		t.Errorf("tail = %q, want %q", got, want)
+	}
+}
+
+func TestTailCutsAtALineToFitTheByteLimit(t *testing.T) {
+	t.Parallel()
+
+	tail := runner.NewTail(100, 10)
+	_, _ = tail.Writer().Write([]byte("aaaa\nbbbb\ncccc\n"))
+
+	if got, want := tail.String(), "... (earlier output left out) ...\nbbbb\ncccc\n"; got != want {
+		t.Errorf("tail = %q, want %q", got, want)
+	}
+}
+
+func TestTailStripsEscapesAndInvalidUTF8(t *testing.T) {
+	t.Parallel()
+
+	tail := runner.NewTail(10, 1000)
+	_, _ = tail.Writer().Write([]byte("\x1b[31mred\x1b[0m \x1b]8;;https://x\x07link\x1b]8;;\x07 \xff\n"))
+
+	if got, want := tail.String(), "red link �\n"; got != want {
+		t.Errorf("tail = %q, want %q", got, want)
+	}
+}
+
+func TestTailKeepsLinesOfTwoStreamsWhole(t *testing.T) {
+	t.Parallel()
+
+	tail := runner.NewTail(10, 1000)
+	out, errw := tail.Writer(), tail.Writer()
+
+	_, _ = out.Write([]byte("hello "))
+	_, _ = errw.Write([]byte("warning\n"))
+	_, _ = out.Write([]byte("world\n"))
+
+	if got, want := tail.String(), "warning\nhello world\n"; got != want {
+		t.Errorf("tail = %q, want %q", got, want)
+	}
+}
+
+func TestTailBoundsALineWithoutNewline(t *testing.T) {
+	t.Parallel()
+
+	tail := runner.NewTail(10, 8)
+	_, _ = tail.Writer().Write(bytes.Repeat([]byte("x"), 100))
+
+	got := tail.String()
+	body := strings.TrimPrefix(got, "... (earlier output left out) ...\n")
+
+	if body == got || len(body) > 8 || strings.Trim(body, "x\n") != "" || !strings.HasSuffix(body, "x\n") {
+		t.Errorf("tail = %q, want the marker and at most 8 bytes of the line", got)
+	}
+}

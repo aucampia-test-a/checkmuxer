@@ -1,0 +1,213 @@
+// Package runner runs the wrapped command: its output goes to the job log as
+// it comes, its tail is kept for the check run, and signals reach it.
+package runner
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"sync"
+	"syscall"
+)
+
+// Exit codes a shell uses when it can't run a command.
+const (
+	ExitCannotExecute = 126
+	ExitNotFound      = 127
+	exitSignalBase    = 128
+)
+
+// Result is how the command ended.
+type Result struct {
+	ExitCode int
+	// Signal is the signal that killed the command, or 0.
+	Signal syscall.Signal
+	// Interrupted says checkmuxer itself got SIGINT, SIGTERM or SIGHUP while
+	// the command ran.
+	Interrupted bool
+	// StartErr says why the command couldn't start, if it couldn't.
+	StartErr error
+}
+
+// Options configure Run.
+type Options struct {
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+	// Tail, when set, gets a copy of stdout and stderr. Without it, the
+	// command writes to Stdout and Stderr itself, so an *os.File such as a
+	// terminal is handed over as is.
+	Tail *Tail
+	// StdoutUntailed keeps stdout out of the tail, for a document such as
+	// SARIF that is read whole instead.
+	StdoutUntailed bool
+}
+
+// Run runs argv and waits for it. SIGTERM and SIGHUP sent to checkmuxer are
+// passed on to the command. SIGINT is passed on only when the command isn't
+// in checkmuxer's process group: a terminal's Ctrl-C already reaches the
+// whole group, and a second SIGINT makes some tools skip their cleanup.
+func Run(ctx context.Context, argv []string, opts Options) (Result, error) {
+	if len(argv) == 0 {
+		return Result{}, errors.New("no command given")
+	}
+
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // Running the given command is the point.
+	cmd.Stdin = opts.Stdin
+
+	var p *pipes
+
+	if opts.Tail == nil {
+		cmd.Stdout = opts.Stdout
+		cmd.Stderr = opts.Stderr
+	} else {
+		var err error
+
+		p, err = pipeThroughTail(cmd, opts)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	defer signal.Stop(sigs)
+
+	if err := cmd.Start(); err != nil {
+		p.closeAll()
+
+		return startFailure(err), nil
+	}
+
+	var copied sync.WaitGroup
+
+	if p != nil {
+		p.closeWriters()
+
+		for _, c := range p.copies {
+			copied.Go(c)
+		}
+	}
+
+	done := make(chan struct{})
+
+	var interrupted bool
+
+	var forwarded sync.WaitGroup
+
+	forwarded.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			case sig := <-sigs:
+				interrupted = true
+
+				if sig == syscall.SIGINT && sameProcessGroup(cmd.Process.Pid) {
+					continue
+				}
+
+				_ = cmd.Process.Signal(sig)
+			}
+		}
+	})
+
+	waitErr := cmd.Wait()
+
+	close(done)
+	forwarded.Wait()
+	copied.Wait()
+
+	res := Result{Interrupted: interrupted}
+
+	var exitErr *exec.ExitError
+	switch {
+	case waitErr == nil:
+	case errors.As(waitErr, &exitErr):
+		res.ExitCode = exitErr.ExitCode()
+
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			res.Signal = ws.Signal()
+			res.ExitCode = exitSignalBase + int(ws.Signal())
+		}
+	default:
+		return res, waitErr
+	}
+
+	return res, nil
+}
+
+type pipes struct {
+	readers, writers []*os.File
+	copies           []func()
+}
+
+// pipeThroughTail gives the command a pipe for stdout and one for stderr,
+// each copied to its writer and the tail once the command has started.
+func pipeThroughTail(cmd *exec.Cmd, opts Options) (*pipes, error) {
+	p := &pipes{}
+
+	for _, s := range []struct {
+		dst    io.Writer
+		into   *io.Writer
+		tailed bool
+	}{{opts.Stdout, &cmd.Stdout, !opts.StdoutUntailed}, {opts.Stderr, &cmd.Stderr, true}} {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			p.closeAll()
+			return nil, err
+		}
+
+		p.readers = append(p.readers, pr)
+		p.writers = append(p.writers, pw)
+		*s.into = pw
+		out := s.dst
+		if s.tailed {
+			out = io.MultiWriter(s.dst, opts.Tail.Writer())
+		}
+
+		p.copies = append(p.copies, func() {
+			_, _ = io.Copy(out, pr)
+			_ = pr.Close()
+		})
+	}
+
+	return p, nil
+}
+
+// closeWriters closes checkmuxer's copies of the write ends once the
+// command has its own, so the reads end when the command's do.
+func (p *pipes) closeWriters() {
+	for _, w := range p.writers {
+		_ = w.Close()
+	}
+}
+
+func (p *pipes) closeAll() {
+	if p == nil {
+		return
+	}
+
+	p.closeWriters()
+
+	for _, r := range p.readers {
+		_ = r.Close()
+	}
+}
+
+func startFailure(err error) Result {
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return Result{ExitCode: ExitNotFound, StartErr: err}
+	}
+
+	return Result{ExitCode: ExitCannotExecute, StartErr: err}
+}
+
+func sameProcessGroup(pid int) bool {
+	childGroup, err := syscall.Getpgid(pid)
+	return err == nil && childGroup == syscall.Getpgrp()
+}

@@ -1,0 +1,6 @@
+formatter:
+  type: basic
+  retain_line_breaks_single: true
+  # Without it, a blank line after a folded block scalar (>-) becomes a
+  # "#magic___^_^___line" comment inside the scalar, as of yamlfmt 0.21.0.
+  scan_folded_as_literal: true

@@ -1,0 +1,159 @@
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: '3'
+
+# Included from Taskfile.yml as example, so these run as
+# task example:go-task:gha:exec -- task validate. See examples/README.md.
+
+vars:
+  EXAMPLES: [go-task, make, mise, npm, shell, python, maven, gradle]
+  # The command each example runs when exec is given none, and its reports
+  # run.
+  EXAMPLE_COMMANDS:
+    map:
+      go-task: task validate
+      make: make -s validate
+      mise: mise run --continue-on-error validate
+      npm: npm run -s validate
+      shell: ./checks.sh
+      python: python3 checks.py
+      maven: ./checks.sh
+      gradle: ./checks.sh
+  # The examples that build a real Java project, which their failing.patch
+  # breaks in place of a fake tool, and whose reports are written from a
+  # copy of the example, so their build output stays out of examples/.
+  PATCHED_EXAMPLES: [maven, gradle]
+  # reports:check leaves those out unless CHECKMUXER_JVM_EXAMPLES is set,
+  # for now, since their real builds made validate three times slower.
+  CHECKED_EXAMPLES: >-
+    {{if .CHECKMUXER_JVM_EXAMPLES}}{{.EXAMPLES | join " "}}{{else}}{{without .EXAMPLES "maven" "gradle" | join " "}}{{end}}
+  # The tool the failing reports make fail.
+  EXAMPLE_FAIL_TOOL: sphinx-build
+  # The fake tools, then the checkmuxer _build puts in .cache/bin.
+  EXAMPLE_PATH: '{{.ROOT_DIR}}/examples/bin:{{.ROOT_DIR}}/.cache/bin'
+  # For the local tasks, kept out of examples/, where checkmuxer's default,
+  # .cache/checkmuxer in the working directory, would put it. The gha tasks
+  # get a fresh one from the fake's own RUNNER_TEMP.
+  EXAMPLE_STATE_DIR: '{{.ROOT_DIR}}/.cache/examples/state'
+
+tasks:
+  '*:gha:exec':
+    desc: Run a command in examples/EXAMPLE as on GitHub Actions, against the fake GitHub API
+    deps: [_build]
+    vars:
+      EXAMPLE: '{{index .MATCH 0}}'
+    requires:
+      vars:
+        - name: EXAMPLE
+          enum: {ref: .EXAMPLES}
+    cmds:
+      - task: _fake
+        vars:
+          EXAMPLE: '{{.EXAMPLE}}'
+          COMMAND: '{{.CLI_ARGS | default (get .EXAMPLE_COMMANDS .EXAMPLE)}}'
+
+  '*:local:exec':
+    desc: Run a command in examples/EXAMPLE as outside GitHub Actions, where checkmuxer only runs the commands
+    deps: [_build]
+    vars:
+      EXAMPLE: '{{index .MATCH 0}}'
+      COMMAND: '{{.CLI_ARGS | default (get .EXAMPLE_COMMANDS .EXAMPLE)}}'
+    requires:
+      vars:
+        - name: EXAMPLE
+          enum: {ref: .EXAMPLES}
+    dir: examples/{{.EXAMPLE}}
+    cmds:
+      - >-
+        env -u GITHUB_ACTIONS PATH={{.EXAMPLE_PATH | q}}:"${PATH}" CHECKMUXER_STATE_DIR={{.EXAMPLE_STATE_DIR | q}} MISE_TRUSTED_CONFIG_PATHS={{print .ROOT_DIR "/examples/mise" | q}} npm_config_update_notifier=false {{.COMMAND}}
+
+  reports:
+    desc: Write each example's check runs, passing and with a tool failing, to examples/EXAMPLE/reports/
+    deps: [_build]
+    cmds:
+      - for: {var: EXAMPLES}
+        task: _reports
+        vars: {EXAMPLE: '{{.ITEM}}', OUT_DIR: examples}
+
+  reports:check:
+    desc: Check that the reports in examples/EXAMPLE/reports/ are up to date
+    deps: [_build]
+    vars:
+      # A directory of its own, so validate runs at once don't clash.
+      REPORTS_CHECK_DIR:
+        sh: mktemp -d "${TMPDIR:-/tmp}/checkmuxer-reports-check.XXXXXX"
+    cmds:
+      - '{{.CM_BEGIN}}'
+      - defer: '{{if .GITHUB_ACTIONS}}checkmuxer end {{shellQuote .TASK}} {{.EXIT_CODE | default 0}}{{end}}'
+      - defer: rm -rf {{.REPORTS_CHECK_DIR | q}}
+      - cmd: >-
+          { tail -n +3 examples/npm/scripts/checks.sh | cmp - <(tail -n +3 examples/shell/checks.sh) || { echo 'examples/npm/scripts/checks.sh differs from examples/shell/checks.sh' >&2; exit 1; }; } {{.CM_TEE}}
+      - for: {var: CHECKED_EXAMPLES}
+        task: _reports
+        vars: {EXAMPLE: '{{.ITEM}}', OUT_DIR: '{{.REPORTS_CHECK_DIR}}'}
+      - for: {var: CHECKED_EXAMPLES}
+        cmd: >-
+          { diff -ru examples/{{.ITEM}}/reports {{print .REPORTS_CHECK_DIR "/" .ITEM "/reports" | q}} || { echo 'examples/{{.ITEM}}/reports is out of date: run task example:reports' >&2; exit 1; }; } {{.CM_TEE}}
+
+  _build:
+    internal: true
+    run: once
+    sources: ['**/*.go', go.mod, go.sum]
+    generates: [.cache/bin/checkmuxer]
+    cmds:
+      - '{{.GO}} build -o .cache/bin/checkmuxer .'
+
+  _reports:
+    internal: true
+    vars:
+      COMMAND: '{{get .EXAMPLE_COMMANDS .EXAMPLE}}'
+      REPORTS: '{{.OUT_DIR}}/{{.EXAMPLE}}/reports'
+    cmds:
+      - task: '{{if has .EXAMPLE .PATCHED_EXAMPLES}}_reports:patched{{else}}_reports:fake-tools{{end}}'
+        vars: {EXAMPLE: '{{.EXAMPLE}}', COMMAND: '{{.COMMAND}}', REPORTS: '{{.REPORTS}}'}
+
+  _reports:fake-tools:
+    internal: true
+    cmds:
+      - task: _fake
+        vars:
+          EXAMPLE: '{{.EXAMPLE}}'
+          REPORT: '{{.REPORTS}}/passing.md'
+          COMMAND: '{{.COMMAND}}'
+      # The command must fail, as the report records.
+      - task: _fake
+        vars:
+          EXAMPLE: '{{.EXAMPLE}}'
+          REPORT: '{{.REPORTS}}/failing.md'
+          COMMAND: env CHECKMUXER_EXAMPLE_FAIL={{.EXAMPLE_FAIL_TOOL}} {{.COMMAND}}
+          EXPECT_FAILURE: true
+
+  _reports:patched:
+    internal: true
+    vars:
+      COPIES:
+        sh: mktemp -d "${TMPDIR:-/tmp}/checkmuxer-example-{{.EXAMPLE}}.XXXXXX"
+    cmds:
+      - defer: rm -rf {{.COPIES | q}}
+      - mkdir -p {{.REPORTS | q}}
+      - for: [passing, failing]
+        # The fake runs in the copy, so the report names it as ., and
+        # writes the report by its absolute path. The copy is outside the
+        # repository, so it gets the PATH mise gives the repository. Gradle
+        # says how long a failed build took, which sed takes out, as
+        # checkmuxer does with its own durations.
+        cmd: >-
+          report="$(cd {{.REPORTS | q}} && pwd)/{{.ITEM}}.md" &&
+          PATH="$({{.MISE_EXEC}} sh -c 'printf %s "${PATH}"')" &&
+          cp -R examples/{{.EXAMPLE}} {{print .COPIES "/" .ITEM | q}} &&
+          cd {{print .COPIES "/" .ITEM | q}} &&
+          rm -rf .gradle build target &&
+          {{if eq .ITEM "failing"}}git apply failing.patch &&{{end}}
+          {{if eq .ITEM "failing"}}! {{end}}{{print .ROOT_DIR "/.cache/bin/checkmuxer" | q}} github fake exec --report "${report}" -e {{print "PATH=" .EXAMPLE_PATH ":${PATH}" | q}} -- {{.COMMAND}} &&
+          sed -E 's/^(BUILD (SUCCESSFUL|FAILED) in ).*/\1[duration]/' "${report}" > "${report}.tmp" &&
+          mv "${report}.tmp" "${report}"
+
+  _fake:
+    internal: true
+    cmds:
+      - cmd: >-
+          {{if .EXPECT_FAILURE}}! {{end}}{{print .ROOT_DIR "/.cache/bin/checkmuxer" | q}} github fake exec -C examples/{{.EXAMPLE}} {{if .REPORT}}--report {{.REPORT | q}}{{end}} -e {{print "PATH=" .EXAMPLE_PATH ":${PATH}" | q}} -e MISE_TRUSTED_CONFIG_PATHS={{print .ROOT_DIR "/examples/mise" | q}} -e npm_config_update_notifier=false -- {{.COMMAND}}

@@ -1,0 +1,113 @@
+# Hooks for prek (https://prek.j178.dev/). Each local hook runs a task from
+# Taskfile.yml; hooks for particular files pass the staged ones after --.
+# There is one hook per check, so each runs only when its files change; the
+# hooks never run task check or task validate, which CI runs. The
+# commit-msg and pre-push hooks refuse commits that name a coding agent.
+# Generated files, marked linguist-generated in .gitattributes, are left out
+# of the Taskfile's file lists; leave them out here too with a top-level
+# exclude: that matches the same paths.
+exclude: ^examples/([^/]+/reports/|gradle/(gradlew|gradlew\.bat|gradle/wrapper/))
+# Hooks run at commit unless they name other stages.
+default_stages: [pre-commit]
+repos:
+  - repo: local
+    hooks:
+      - id: golangci-lint
+        name: golangci-lint
+        entry: task golangci-lint:fix
+        language: system
+        types: [go]
+        pass_filenames: false
+      - id: go-vet
+        name: go vet
+        entry: task go:vet
+        language: system
+        types: [go]
+        pass_filenames: false
+      - id: govulncheck
+        name: govulncheck
+        entry: task govulncheck
+        language: system
+        files: (\.go|(^|/)go\.(mod|sum))$
+        pass_filenames: false
+      - id: deadcode
+        name: deadcode
+        entry: task deadcode
+        language: system
+        types: [go]
+        pass_filenames: false
+      - id: terraform-fmt
+        name: terraform fmt
+        entry: task terraform:fix
+        language: system
+        files: \.tf$
+        pass_filenames: false
+      - id: terraform-validate
+        name: terraform validate
+        entry: task terraform:check
+        language: system
+        files: \.tf$
+        pass_filenames: false
+      - id: shfmt
+        name: shfmt
+        entry: task shfmt:fix --
+        language: system
+        files: \.sh$
+      - id: shellcheck
+        name: shellcheck
+        entry: task shellcheck --
+        language: system
+        files: \.sh$
+      - id: codespell
+        name: codespell
+        entry: task codespell --
+        language: system
+        types: [text]
+        exclude: (^|/)(go\.sum|mise\.lock)$
+      - id: rumdl
+        name: rumdl
+        entry: task rumdl:fix --
+        language: system
+        types: [markdown]
+      - id: lychee
+        name: lychee
+        entry: task lychee:check --
+        language: system
+        types: [markdown]
+      - id: yamlfmt
+        name: yamlfmt
+        entry: task yamlfmt:fix --
+        language: system
+        types: [yaml]
+      - id: zizmor
+        name: zizmor
+        entry: task zizmor
+        language: system
+        files: ^\.github/workflows/
+        pass_filenames: false
+      - id: actionlint
+        name: actionlint
+        entry: task actionlint
+        language: system
+        files: ^\.github/workflows/
+        pass_filenames: false
+      - id: agent-names-commit-msg
+        name: no coding agent in the commit message
+        entry: task agent-names:commit-msg --
+        language: system
+        stages: [commit-msg]
+      - id: agent-names-push
+        name: no coding agent in pushed commits
+        entry: task agent-names:push
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+  - repo: builtin
+    hooks:
+      - id: check-added-large-files
+      - id: check-merge-conflict
+      - id: check-symlinks
+      - id: mixed-line-ending
+      - id: detect-private-key
+      - id: check-executables-have-shebangs
