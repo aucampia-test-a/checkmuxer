@@ -1,0 +1,596 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/term"
+
+	"github.com/aucampia/checkmuxer/internal/ghapp"
+)
+
+const (
+	defaultHost = "github.com"
+	// The longest any wait on the browser lasts; GitHub's manifest codes
+	// last an hour too.
+	browserWait = time.Hour
+)
+
+// appFlags are the flags every `github app` command takes.
+type appFlags struct {
+	Hostname string `help:"The GitHub server, as gh's --hostname. Defaults to GH_HOST, then the remote of the working directory's repository with --current-repo or --current-org, then gh's default host." placeholder:"HOST"`
+	Verbose  bool   `help:"Also show the commands and calls that only read."                                                                                                                                short:"v"`
+}
+
+// appSession is one run of a `github app` command.
+type appSession struct {
+	env    *Env
+	ctx    context.Context //nolint:containedctx // One per command run.
+	flags  appFlags
+	apply  bool
+	browse bool
+	gh     *ghRunner
+	echo   echoer
+	// self is how checkmuxer was run, to start the commands it suggests.
+	self string
+	host string
+	// hostArg says the host goes in suggested commands as --hostname.
+	hostArg bool
+	server  string
+	apiURL  string
+	login   string
+	scopes  []string
+	dataDir string
+
+	steps []string
+	done  int
+	// changes counts the changes run, and changesAtDone those run when the
+	// last step was done, so a step stopped part way shows.
+	changes       int
+	changesAtDone int
+
+	// varCache holds the variables read, until something changes.
+	varCache map[string]map[string]string
+
+	// browsers are the browsers being opened, which the command doesn't
+	// wait on, since one run straight from BROWSER can stay running until
+	// its window closes.
+	browsers sync.WaitGroup
+}
+
+// browserGrace is how long a command, once done, waits for the browsers it
+// opened to start.
+const browserGrace = 2 * time.Second
+
+// runApp runs fn in a session, and reports what was done and what wasn't
+// when it stops part way.
+func runApp(env *Env, flags appFlags, apply, noBrowser bool, fn func(*appSession) error) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	s := &appSession{env: env, ctx: ctx, flags: flags, apply: apply, browse: !noBrowser, self: env.Self}
+	if s.self == "" {
+		s.self = "checkmuxer"
+	}
+	s.echo = echoer{w: env.Stdout, paint: env.Out.Notice}
+	s.gh = &ghRunner{environ: env.environ()}
+
+	if flags.Verbose {
+		s.gh.trace = func(line string) { fmt.Fprintln(env.Stderr, env.Err.Dim(line)) }
+	}
+
+	err := fn(s)
+	if err != nil && s.apply && len(s.steps) > 0 {
+		s.reportStop()
+	}
+
+	s.waitBrowsers()
+
+	return err
+}
+
+// openBrowser opens u in the background, so that the command goes on, such
+// as to serve the page the browser loads, while the browser runs.
+func (s *appSession) openBrowser(u string) {
+	s.browsers.Go(func() {
+		if err := ghapp.OpenBrowser(context.WithoutCancel(s.ctx), s.lookup("BROWSER"), u, s.env.Stderr, s.env.Stderr); err != nil {
+			s.warnf("couldn't open a browser (%v); open the URL yourself", err)
+		}
+	})
+}
+
+// waitBrowsers gives the browsers opened a moment to start, or to fail,
+// and leaves those still running.
+func (s *appSession) waitBrowsers() {
+	done := make(chan struct{})
+
+	go func() {
+		s.browsers.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(browserGrace):
+	}
+}
+
+// plan names the steps a command with --apply takes, in order, for the
+// report when it stops part way.
+// Steps already done stay, so setup's registration comes before install's
+// steps.
+func (s *appSession) plan(steps ...string) { s.steps = append(s.steps[:s.done:s.done], steps...) }
+
+// stepDone marks the next planned step done.
+func (s *appSession) stepDone() {
+	if s.done < len(s.steps) {
+		s.done++
+	}
+
+	s.changesAtDone = s.changes
+}
+
+func (s *appSession) reportStop() {
+	w := s.env.Stderr
+	partly := s.changes > s.changesAtDone
+
+	if s.done == 0 && !partly {
+		fmt.Fprintln(w, s.env.Err.Warning("Stopped before changing anything."))
+
+		return
+	}
+
+	fmt.Fprintln(w, s.env.Err.Warning("Stopped part way."))
+
+	list := func(title string, steps []string) {
+		if len(steps) == 0 {
+			return
+		}
+
+		fmt.Fprintln(w, title)
+
+		for _, st := range steps {
+			fmt.Fprintf(w, "  - %s\n", st)
+		}
+	}
+
+	rest := s.steps[s.done:]
+
+	list("Done:", s.steps[:s.done])
+
+	if partly && len(rest) > 0 {
+		list("Partly done:", rest[:1])
+		rest = rest[1:]
+	}
+
+	list("Not done:", rest)
+}
+
+func (s *appSession) lookup(name string) string {
+	v, _ := s.env.Lookup(name)
+
+	return strings.TrimSpace(v)
+}
+
+func (s *appSession) sayf(format string, args ...any) {
+	fmt.Fprintf(s.env.Stdout, format+"\n", args...)
+}
+
+func (s *appSession) warnf(format string, args ...any) {
+	fmt.Fprintf(s.env.Stderr, "%s %s: %s\n", s.env.Err.Dim("checkmuxer:"), s.env.Err.Warning("warning"), fmt.Sprintf(format, args...))
+}
+
+func (s *appSession) trace(line string) {
+	if s.gh.trace != nil {
+		s.gh.trace(line)
+	}
+}
+
+func (s *appSession) bold(v string) string   { return s.env.Out.Bold(v) }
+func (s *appSession) notice(v string) string { return s.env.Out.Notice(v) }
+
+// change runs a change, echoed first as desc; without --apply it only says
+// it would.
+func (s *appSession) change(desc string, run func() error) error {
+	if !s.apply {
+		fmt.Fprintf(s.env.Stdout, "  would run: %s\n", desc)
+
+		return nil
+	}
+
+	s.echo.line(desc)
+
+	// Counted before it runs, since a change that fails may still have
+	// changed something.
+	s.changes++
+
+	return run()
+}
+
+// ghChange runs gh command c as a change.
+func (s *appSession) ghChange(c ghCmd) error {
+	return s.change(c.String(s.host), func() error {
+		s.varCache = nil
+		_, err := s.gh.run(s.ctx, c)
+
+		return err
+	})
+}
+
+// local makes a change on this computer, such as deleting a file; without
+// --apply it only says it would.
+func (s *appSession) local(desc string, run func() error) error {
+	if !s.apply {
+		fmt.Fprintf(s.env.Stdout, "  would: %s\n", desc)
+
+		return nil
+	}
+
+	fmt.Fprintf(s.env.Stdout, "  %s\n", doing(desc))
+
+	s.changes++
+
+	return run()
+}
+
+// cmd is a checkmuxer github app command, run the way checkmuxer was.
+func (s *appSession) cmd(args string) string {
+	if s.hostArg {
+		args += " --hostname " + s.host
+	}
+
+	return s.self + " github app " + args
+}
+
+// doing turns a change's description, which starts with a verb, as in
+// "delete the key", into what is being done, as in "deleting the key".
+func doing(desc string) string {
+	verb, rest, _ := strings.Cut(desc, " ")
+	if ing, ok := gerunds[verb]; ok {
+		return ing + " " + rest
+	}
+
+	return desc
+}
+
+var gerunds = map[string]string{
+	"delete": "deleting", "drop": "dropping", "keep": "keeping", "mark": "marking", "put": "putting",
+	"record": "recording", "replace": "replacing", "write": "writing",
+}
+
+// openPage opens u in the browser, or with --no-browser prints it, and
+// says what the user is to do there, action, unless it is empty.
+func (s *appSession) openPage(page, action, u string) {
+	if !s.apply {
+		if action == "" {
+			s.sayf("  would open %s: %s", page, s.notice(u))
+		} else {
+			s.sayf("  would open %s, for you to %s there: %s", page, action, s.notice(u))
+		}
+
+		return
+	}
+
+	if s.browse {
+		s.sayf("Opening %s: %s", page, s.notice(u))
+	} else {
+		s.sayf("Required user action: go to %s: %s", page, s.notice(u))
+	}
+
+	if action != "" {
+		s.sayf("Required user action: %s.", action)
+	}
+
+	if s.browse {
+		s.openBrowser(u)
+	}
+}
+
+// stdinTerminal is stdin, when it is a terminal.
+func (s *appSession) stdinTerminal() io.Reader {
+	if f, ok := s.env.Stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		return f
+	}
+
+	return nil
+}
+
+// waitEnter waits for Enter on the terminal.
+func (s *appSession) waitEnter(prompt string) error {
+	in := s.stdinTerminal()
+	if in == nil {
+		return errors.New("stdin isn't a terminal, so checkmuxer can't wait for Enter")
+	}
+
+	fmt.Fprint(s.env.Stderr, prompt+" Press Enter once done. ")
+
+	line := make(chan error, 1)
+
+	go func() {
+		_, err := bufio.NewReader(in).ReadString('\n')
+		line <- err
+	}()
+
+	select {
+	case err := <-line:
+		return err
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+// resolveHost finds the host every call goes to, as I14 says, and checks
+// gh is logged in to it. repoHint is the working directory's repository's
+// host, when --current-repo or --current-org found it.
+func (s *appSession) resolveHost(repoHint string) error {
+	host := s.flags.Hostname
+	if host == "" {
+		host = s.lookup("GH_HOST")
+	}
+
+	// A host neither GH_HOST nor gh's default gives goes in the commands it
+	// suggests, so they reach the same server.
+	s.hostArg = host == "" && repoHint != "" || s.flags.Hostname != ""
+
+	if host == "" {
+		host = repoHint
+	}
+
+	if host == "" {
+		host = s.ghDefaultHost()
+	}
+
+	s.host = strings.ToLower(host)
+	s.server = "https://" + s.host
+	s.gh.host = s.host
+
+	if v := s.lookup("GITHUB_SERVER_URL"); v != "" {
+		u, err := url.Parse(v)
+		if err != nil || !strings.EqualFold(u.Host, s.host) {
+			return fmt.Errorf("GITHUB_SERVER_URL is %s, another host than %s; unset it, or give --hostname to match", v, s.host)
+		}
+	}
+
+	switch {
+	case s.lookup("GITHUB_API_URL") != "":
+		s.apiURL = strings.TrimRight(s.lookup("GITHUB_API_URL"), "/")
+	case s.host == defaultHost:
+		s.apiURL = "https://api.github.com"
+	case strings.HasSuffix(s.host, ".ghe.com"):
+		s.apiURL = "https://api." + s.host
+	default:
+		s.apiURL = s.server + "/api/v3"
+	}
+
+	if err := s.checkLogin(); err != nil {
+		return err
+	}
+
+	dir := s.lookup("XDG_DATA_HOME")
+	if dir == "" {
+		home := s.lookup("HOME")
+		if home == "" {
+			return errors.New("neither XDG_DATA_HOME nor HOME is set")
+		}
+
+		dir = filepath.Join(home, ".local", "share")
+	}
+
+	s.dataDir = filepath.Join(dir, "checkmuxer")
+
+	return nil
+}
+
+const ghAuthSuccess = "success"
+
+type ghAuthStatus struct {
+	Hosts map[string][]struct {
+		State  string `json:"state"`
+		Active bool   `json:"active"`
+		Login  string `json:"login"`
+		Scopes string `json:"scopes"`
+	} `json:"hosts"`
+}
+
+// ghDefaultHost is the host gh uses without GH_HOST: github.com, unless gh
+// is logged in to one other host alone.
+func (s *appSession) ghDefaultHost() string {
+	var st ghAuthStatus
+
+	out, err := s.gh.read(s.ctx, gh("auth", "status", "--json", "hosts"))
+	if err != nil || json.Unmarshal(out, &st) != nil || len(st.Hosts) != 1 {
+		return defaultHost
+	}
+
+	for h := range st.Hosts {
+		return h
+	}
+
+	return defaultHost
+}
+
+func (s *appSession) checkLogin() error {
+	var st ghAuthStatus
+
+	out, err := s.gh.read(s.ctx, gh("auth", "status", "--json", "hosts", "--hostname", s.host))
+	if err != nil {
+		return err
+	}
+
+	if err := json.Unmarshal(out, &st); err != nil {
+		return fmt.Errorf("gh auth status: reading the answer: %w", err)
+	}
+
+	for _, acct := range st.Hosts[s.host] {
+		if acct.Active && acct.State == ghAuthSuccess {
+			s.login = acct.Login
+
+			for sc := range strings.SplitSeq(acct.Scopes, ",") {
+				if sc = strings.TrimSpace(sc); sc != "" {
+					s.scopes = append(s.scopes, sc)
+				}
+			}
+
+			return nil
+		}
+	}
+
+	return fmt.Errorf("gh isn't logged in to %s; run: gh auth login --hostname %s", s.host, s.host)
+}
+
+// requireAdminOrg stops when gh's token lacks admin:org, as far as its
+// scopes say; a token without scopes, such as a fine-grained one, is left
+// to GitHub to refuse.
+func (s *appSession) requireAdminOrg(why string) error {
+	if len(s.scopes) == 0 || slices.Contains(s.scopes, "admin:org") {
+		return nil
+	}
+
+	return adminOrgError(why)
+}
+
+func adminOrgError(why string) error {
+	return fmt.Errorf("%s needs the admin:org scope on gh's token; run: gh auth refresh -s admin:org", why)
+}
+
+// orgCallError turns a refusal for want of admin:org into the command that
+// fixes it.
+func orgCallError(err error, why string) error {
+	if needsAdminOrg(err) {
+		return adminOrgError(why)
+	}
+
+	return err
+}
+
+// currentRepo is the working directory's repository, as gh finds it, and
+// its host. With several GitHub remotes and no default it stops, as R8
+// says.
+func (s *appSession) currentRepo() (string, string, error) {
+	if s.flags.Hostname != "" {
+		s.gh.host = s.flags.Hostname
+	}
+
+	out, err := s.gh.read(s.ctx, gh("repo", "view", "--json", "nameWithOwner,url"))
+	if err != nil {
+		return "", "", fmt.Errorf("finding the working directory's repository: %w", err)
+	}
+
+	var view struct {
+		NameWithOwner string `json:"nameWithOwner"`
+		URL           string `json:"url"`
+	}
+
+	if err := json.Unmarshal(out, &view); err != nil || view.NameWithOwner == "" {
+		return "", "", fmt.Errorf("gh repo view: reading the answer: %s", out)
+	}
+
+	u, err := url.Parse(view.URL)
+	if err != nil {
+		return "", "", fmt.Errorf("gh repo view: reading the URL %q: %w", view.URL, err)
+	}
+
+	if s.lookup("GH_REPO") == "" {
+		def, _ := s.gh.read(s.ctx, gh("repo", "set-default", "--view"))
+		if strings.TrimSpace(string(def)) == "" {
+			if remotes := s.githubRemotes(u.Host); len(remotes) > 1 {
+				return "", "", fmt.Errorf("the working directory's repository has %d remotes on %s (%s) and no default; "+
+					"pick one with gh repo set-default, or give --repo OWNER/NAME", len(remotes), u.Host, strings.Join(remotes, ", "))
+			}
+		}
+	}
+
+	fmt.Fprintf(s.env.Stdout, "Using the working directory's repository, %s.\n", s.bold(view.NameWithOwner))
+
+	return view.NameWithOwner, strings.ToLower(u.Host), nil
+}
+
+// githubRemotes lists the git remotes whose URLs are on host.
+func (s *appSession) githubRemotes(host string) []string {
+	cmd := exec.CommandContext(s.ctx, "git", "remote", "-v")
+	cmd.Env = s.env.environ()
+
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+
+	var names []string
+
+	for line := range strings.Lines(string(out)) {
+		f := strings.Fields(line)
+		if len(f) >= 2 && strings.EqualFold(remoteHost(f[1]), host) && !slices.Contains(names, f[0]) {
+			names = append(names, f[0])
+		}
+	}
+
+	return names
+}
+
+// remoteHost is the host of a git remote URL, as https://HOST/..., ssh://
+// or scp-like git@HOST:....
+func remoteHost(remote string) string {
+	if u, err := url.Parse(remote); err == nil && u.Host != "" {
+		return u.Hostname()
+	}
+
+	if at := strings.Index(remote, "@"); at >= 0 {
+		remote = remote[at+1:]
+	}
+
+	if host, _, ok := strings.Cut(remote, ":"); ok {
+		return host
+	}
+
+	return ""
+}
+
+// lockRecord takes the App record's lock for a command that writes it.
+func (s *appSession) lockRecord() (*ghapp.RecordFile, error) {
+	return ghapp.LockRecord(s.ctx, ghapp.RecordPath(s.dataDir), func() {
+		s.warnf("another checkmuxer command has the App record open; waiting for it")
+	})
+}
+
+// openRecord opens the App record: locked with --apply, since the command
+// writes it then, and read only otherwise.
+func (s *appSession) openRecord() (*ghapp.RecordFile, error) {
+	if s.apply {
+		return s.lockRecord()
+	}
+
+	return ghapp.ReadRecord(ghapp.RecordPath(s.dataDir))
+}
+
+// saveRecord saves the record with --apply.
+func (s *appSession) saveRecord(rec *ghapp.RecordFile) error {
+	if !s.apply {
+		return nil
+	}
+
+	return rec.Save()
+}
+
+// appClient signs calls as the app with key.
+func (s *appSession) appClient(issuer string, key *ghapp.Key) *ghapp.AppClient {
+	c := &ghapp.AppClient{APIURL: s.apiURL, Issuer: issuer, Key: key}
+	if s.gh.trace != nil {
+		c.Trace = func(call string, status int) { s.trace(fmt.Sprintf("%s: %d", call, status)) }
+	}
+
+	return c
+}

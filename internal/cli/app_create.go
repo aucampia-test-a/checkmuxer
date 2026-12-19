@@ -1,0 +1,454 @@
+package cli
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/aucampia/checkmuxer/internal/ghapp"
+	"github.com/aucampia/checkmuxer/internal/setup"
+)
+
+const suffixBytes = 3
+
+// GitHubAppCreateCmd is `checkmuxer github app create`.
+type GitHubAppCreateCmd struct {
+	appFlags `embed:""`
+
+	Owner     string `help:"Register the app for the organization ORG rather than for you."                                       placeholder:"ORG"`
+	Name      string `help:"The app's name, unique on GitHub. Defaults to checkmuxer-ORG, or to checkmuxer- and a random suffix."`
+	KeyStore  string `default:""                                                                                                  enum:",org,file,keyring" help:"Where the key goes: org, the organization's secret; file; or keyring, the system keyring. Defaults to org for an organization on a paid plan, and keyring otherwise." placeholder:"org|file|keyring"`
+	KeyFile   string `help:"Store the key in a file at PATH, rather than the default path."                                       placeholder:"PATH"       type:"path"`
+	NoBrowser bool   `help:"Print the URL to open, without opening a browser."`
+	Apply     bool   `help:"Register the app and store its key, rather than only saying what it would do."`
+}
+
+// Validate implements kong's validation hook.
+func (c *GitHubAppCreateCmd) Validate() error { return keyStoreXorFile(c.KeyStore, c.KeyFile) }
+
+func keyStoreXorFile(store, file string) error {
+	if store != "" && file != "" {
+		return errors.New("--key-store and --key-file can't be used together")
+	}
+
+	return nil
+}
+
+// Run implements the command.
+func (c *GitHubAppCreateCmd) Run(env *Env) error {
+	return runApp(env, c.appFlags, c.Apply, c.NoBrowser, func(s *appSession) error {
+		if err := s.resolveHost(""); err != nil {
+			return err
+		}
+
+		reg, err := s.prepareRegistration(regOpts{owner: c.Owner, name: c.Name, store: c.KeyStore, keyFile: c.KeyFile})
+		if err != nil {
+			return err
+		}
+
+		if !s.apply {
+			s.describeRegistration(reg)
+
+			return nil
+		}
+
+		rec, err := s.lockRecord()
+		if err != nil {
+			return err
+		}
+		defer rec.Close()
+
+		// Another command may have recorded an app while this one waited for
+		// the lock.
+		if err := s.noAppYet(rec, reg.owner); err != nil {
+			return err
+		}
+
+		app, key, err := s.register(reg)
+		if err != nil {
+			return err
+		}
+
+		if err := s.storeKey(reg, app, key, rec); err != nil {
+			return err
+		}
+
+		s.installHint(app)
+
+		return nil
+	})
+}
+
+// installHint says how to install the app next, one command a line, so
+// each can be copied.
+func (s *appSession) installHint(app *ghapp.App) {
+	targets := []string{"--repo=" + app.Owner + "/NAME", "--current-repo"}
+	if app.OwnerType == ghapp.OwnerOrganization {
+		targets = append(targets, "--org="+app.Owner, "--current-org")
+	}
+
+	s.sayf("\nInstall it next, with one of:\n")
+
+	for _, t := range targets {
+		s.sayf("  %s", s.notice(s.cmd("install "+t)))
+	}
+
+	s.sayf("")
+}
+
+type regOpts struct {
+	owner, name, store, keyFile string
+	// repo is the repository setup installs on, so store none is allowed.
+	repo string
+}
+
+// registration is an app about to be registered.
+type registration struct {
+	owner string
+	isOrg bool
+	name  string
+	// randomName says name has a random suffix, which a dry run doesn't
+	// show, since the real run picks another.
+	randomName bool
+	store      string
+	keyFile    string
+	// orgVars are the organization's app variables there already.
+	orgVars map[string]string
+}
+
+// noAppYet stops when the record has an app of owner already.
+func (s *appSession) noAppYet(rec *ghapp.RecordFile, owner string) error {
+	if app := rec.Record.Find(s.server, owner); app != nil {
+		return fmt.Errorf("%s already has the app %s on %s; one app an owner. Delete it first with `%s`",
+			owner, app.Slug, s.host, s.cmd("delete --owner "+owner))
+	}
+
+	return nil
+}
+
+// prepareRegistration checks everything that can be checked before the app
+// is registered, so no key is made with nowhere to go.
+func (s *appSession) prepareRegistration(o regOpts) (*registration, error) {
+	reg := &registration{owner: o.owner, store: o.store, keyFile: o.keyFile}
+
+	if reg.owner == "" {
+		reg.owner = s.login
+	} else {
+		acct, err := s.account(reg.owner)
+		if err != nil {
+			return nil, err
+		}
+
+		if acct.Type != ghTypeOrganization {
+			return nil, fmt.Errorf("--owner %s is a personal account, not an organization; leave --owner out to register the app for %s", reg.owner, s.login)
+		}
+
+		reg.isOrg = true
+	}
+
+	rec, err := ghapp.ReadRecord(ghapp.RecordPath(s.dataDir))
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.noAppYet(rec, reg.owner); err != nil {
+		return nil, err
+	}
+
+	free := false
+	if reg.isOrg {
+		if free, err = s.orgFree(reg.owner); err != nil {
+			return nil, err
+		}
+	}
+
+	if reg.keyFile != "" {
+		reg.store = ghapp.StoreFile
+	}
+
+	if reg.store == "" {
+		switch {
+		case o.repo != "" && !reg.isOrg:
+			reg.store = ghapp.StoreNone
+		case reg.isOrg && !free:
+			reg.store = ghapp.StoreOrg
+		default:
+			reg.store = ghapp.StoreKeyring
+		}
+	}
+
+	reg.name = o.name
+	if reg.name == "" {
+		reg.name, err = appName(reg.owner, reg.isOrg)
+		if err != nil {
+			return nil, err
+		}
+
+		reg.randomName = !reg.isOrg
+	}
+
+	return reg, s.checkStore(reg, o.repo, free)
+}
+
+// checkStore checks the key store can take the key.
+func (s *appSession) checkStore(reg *registration, repo string, free bool) error {
+	switch reg.store {
+	case ghapp.StoreNone:
+		if repo == "" {
+			return errors.New("--key-store none needs a repository to put the key in; give --repo or --current-repo, or another key store")
+		}
+	case ghapp.StoreOrg:
+		if !reg.isOrg {
+			return fmt.Errorf("--key-store org is for an organization's app, and %s is a personal account", reg.owner)
+		}
+
+		if err := s.requireAdminOrg("--key-store org"); err != nil {
+			return err
+		}
+
+		vars, err := s.variables(reg.owner)
+		if err != nil {
+			return orgCallError(err, "--key-store org")
+		}
+
+		sec, err := s.orgSecret(reg.owner)
+		if err != nil {
+			return orgCallError(err, "--key-store org")
+		}
+
+		if own := appOnly(vars); len(own) > 0 || sec != nil {
+			which := "an app's credentials"
+			if slug := own[varSlug]; slug != "" {
+				which = "the app " + slug + "'s credentials"
+			}
+
+			return fmt.Errorf("%s holds %s already, which --key-store org would write over: "+
+				"to use that app, run `%s`; otherwise take them away first, or pick another key store with --key-store",
+				reg.owner, which, s.cmd("install --org "+reg.owner))
+		}
+
+		reg.orgVars = vars
+
+		if free {
+			s.warnf("%s is on GitHub Free, where an organization's secrets and variables reach its public repositories only; "+
+				"private and internal ones need their own, with `install --key-source record` or `new`", reg.owner)
+		}
+	case ghapp.StoreFile:
+		if reg.keyFile == "" {
+			reg.keyFile = s.defaultKeyFile(reg.owner)
+		}
+
+		if _, err := os.Lstat(reg.keyFile); err == nil {
+			return fmt.Errorf("the key file %s is there already, and a key file is never written over", reg.keyFile)
+		}
+	case ghapp.StoreKeyring:
+		if err := (ghapp.Keyring{}).Check(ghapp.KeyringAccount(s.host, reg.owner)); err != nil {
+			if errors.Is(err, ghapp.ErrKeyringHasKey) {
+				return fmt.Errorf("%w, which a new app's key would write over, and which may be the only copy of an app's key the App record has lost: "+
+					"recover it, or remove it from the keyring yourself, or pick another key store with --key-store", err)
+			}
+
+			return fmt.Errorf("%w; pick another key store with --key-store", err)
+		}
+	}
+
+	return nil
+}
+
+// appNamePrefix starts every app name checkmuxer picks.
+const appNamePrefix = "checkmuxer-"
+
+func appName(owner string, isOrg bool) (string, error) {
+	if isOrg {
+		return appNamePrefix + owner, nil
+	}
+
+	buf := make([]byte, suffixBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+
+	return appNamePrefix + hex.EncodeToString(buf), nil
+}
+
+func (reg *registration) ownerDesc() string {
+	if reg.isOrg {
+		return "the organization " + reg.owner
+	}
+
+	return reg.owner
+}
+
+// describeRegistration is what a dry run of create says.
+func (s *appSession) describeRegistration(reg *registration) {
+	name := reg.name
+	if reg.randomName {
+		name = appNamePrefix + "<random>"
+	}
+
+	// Without HTML escaping, so the placeholders read as they are.
+	var manifest strings.Builder
+
+	enc := json.NewEncoder(&manifest)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("  ", "  ")
+	_ = enc.Encode(setup.NewManifest(name, "http://127.0.0.1:<port>/callback")) //nolint:errchkjson // A manifest always marshals.
+
+	s.sayf("Would register the GitHub App %s for %s on %s, with the manifest:\n\n  %s", s.bold(name), reg.ownerDesc(), s.host, manifest.String())
+	s.sayf("Would put its key in key store %s:", s.bold(reg.store))
+
+	placeholder := &ghapp.App{Owner: reg.owner, Slug: name}
+	key := &ghapp.Key{}
+
+	switch reg.store {
+	case ghapp.StoreOrg:
+		_ = s.setOrgCreds(reg.owner, placeholder, key, visibilitySelected, reg.orgVars)
+	case ghapp.StoreFile:
+		_ = s.local("write the key to "+reg.keyFile+", mode 0600", nil)
+	case ghapp.StoreKeyring:
+		_ = s.local("put the key in the system keyring as "+ghapp.KeyringService+" "+ghapp.KeyringAccount(s.host, reg.owner), nil)
+	case ghapp.StoreNone:
+		_ = s.local("keep the key in memory, for the repository's secret alone", nil)
+	}
+
+	_ = s.local("record the app in "+ghapp.RecordPath(s.dataDir), nil)
+	s.sayf("\nNothing was registered and no key was made; run it again with --apply.")
+}
+
+// register runs the manifest flow and returns the app, with its key in
+// memory.
+func (s *appSession) register(reg *registration) (*ghapp.App, *ghapp.Key, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, browserWait)
+	defer cancel()
+
+	org := ""
+	if reg.isOrg {
+		org = reg.owner
+	}
+
+	flow := &setup.Flow{ServerURL: s.server, APIURL: s.apiURL, Org: org, Name: reg.name}
+
+	start, err := flow.Listen(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if s.browse {
+		fmt.Fprintf(s.env.Stderr, "Opening the registration page: %s\n", s.env.Err.Notice(start))
+	} else {
+		fmt.Fprintf(s.env.Stderr, "Required user action: go to the registration page: %s\n", s.env.Err.Notice(start))
+	}
+
+	fmt.Fprintf(s.env.Stderr, "Required user action: register the GitHub App %s on GitHub there.\n", s.env.Err.Bold(reg.name))
+
+	if s.browse {
+		s.openBrowser(start)
+	}
+
+	got, err := flow.Wait(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("nothing was registered: %w", err)
+	}
+
+	key, err := ghapp.ParseKey([]byte(got.PEM), "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("the key GitHub gave for %s: %w", got.Slug, err)
+	}
+
+	ownerType := ghapp.OwnerUser
+	if reg.isOrg {
+		ownerType = ghapp.OwnerOrganization
+	}
+
+	app := &ghapp.App{
+		ServerURL: s.server, Owner: reg.owner, OwnerType: ownerType,
+		ID: got.ID, Slug: got.Slug, ClientID: got.ClientID, KeyStore: reg.store, Keys: []*ghapp.KeyEntry{},
+	}
+
+	s.sayf("Registered the GitHub App %s, id %d, client id %s, with the key %s.", s.bold(app.Slug), app.ID, s.bold(app.ClientID), s.bold(key.Fingerprint))
+
+	return app, key, nil
+}
+
+// storeKey puts the new app's key in its store and records the app. When
+// storing fails, or is interrupted, the key goes to the default file path
+// rather than being lost, the app is recorded with store file, and it
+// stops.
+func (s *appSession) storeKey(reg *registration, app *ghapp.App, key *ghapp.Key, rec *ghapp.RecordFile) error {
+	err := s.putInStore(reg, app, key)
+
+	// With store none there is nothing to store: the app is recorded, and an
+	// interrupt stops setup's install, which writes the key to a file.
+	if err == nil && s.ctx.Err() != nil && reg.store != ghapp.StoreNone {
+		err = s.ctx.Err()
+	}
+
+	if err != nil && reg.store != ghapp.StoreNone {
+		path, ferr := s.writeFallbackKey(app.Owner, key)
+		if ferr != nil {
+			return fmt.Errorf("storing the key failed (%w), and so did writing it to a file (%w); generate a new key on %s",
+				err, ferr, s.appSettingsURL(app, "key_pairs"))
+		}
+
+		app.KeyStore, app.KeyFile = ghapp.StoreFile, path
+		app.Keys = nil
+		app.EnsureKey(key.Fingerprint).Stored = true
+		rec.Record.Apps = append(rec.Record.Apps, app)
+
+		if serr := rec.Save(); serr != nil {
+			return errors.Join(err, serr)
+		}
+
+		return fmt.Errorf("storing the key in key store %s failed, so it is in %s and the app is recorded with key store file: %w", reg.store, path, err)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	rec.Record.Apps = append(rec.Record.Apps, app)
+	if err := rec.Save(); err != nil {
+		return err
+	}
+
+	s.sayf("Recorded the app in %s.", rec.Path)
+
+	return nil
+}
+
+func (s *appSession) putInStore(reg *registration, app *ghapp.App, key *ghapp.Key) error {
+	switch reg.store {
+	case ghapp.StoreOrg:
+		if err := s.setOrgCreds(reg.owner, app, key, visibilitySelected, reg.orgVars); err != nil {
+			return err
+		}
+
+		app.AddHolder(key.Fingerprint, reg.owner)
+		s.sayf("Put the key %s in %s's secret, with its variables, visible to no repository yet.", key.Fingerprint, reg.owner)
+	case ghapp.StoreFile:
+		if err := s.local("write the key "+key.Fingerprint+" to "+reg.keyFile+", mode 0600", func() error {
+			return ghapp.WriteNewKeyFile(reg.keyFile, key.PEM)
+		}); err != nil {
+			return err
+		}
+
+		app.KeyFile = reg.keyFile
+		app.EnsureKey(key.Fingerprint).Stored = true
+	case ghapp.StoreKeyring:
+		account := ghapp.KeyringAccount(s.host, app.Owner)
+		if err := s.local("put the key "+key.Fingerprint+" in the system keyring as "+ghapp.KeyringService+" "+account, func() error {
+			return ghapp.Keyring{}.Set(account, key)
+		}); err != nil {
+			return err
+		}
+
+		app.EnsureKey(key.Fingerprint).Stored = true
+	}
+
+	return nil
+}

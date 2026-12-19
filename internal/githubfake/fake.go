@@ -94,10 +94,12 @@ type Failure struct {
 	Method string
 	// PathPrefix matches the start of the request path.
 	PathPrefix string
-	Times      int
-	Status     int
-	Header     map[string]string
-	Body       string
+	// Path, when set, matches the whole request path instead.
+	Path   string
+	Times  int
+	Status int
+	Header map[string]string
+	Body   string
 	// ResetIn, when set, makes the response a spent rate limit that resets
 	// ResetIn after it is sent, as X-RateLimit-Remaining and
 	// X-RateLimit-Reset say.
@@ -136,6 +138,16 @@ type Config struct {
 	Repository string
 	// OnRequest, when set, gets each request once it is answered.
 	OnRequest func(Answer)
+
+	// Accounts, when set, are the users and organizations the account,
+	// repository and Actions secrets and variables endpoints know.
+	Accounts []Account
+	// User is gh's user, whose repositories GET /user/repos lists.
+	User string
+	// Apps, when set, are the GitHub Apps whose JWTs the app endpoints
+	// accept, in place of AppClientID and AppKey, each answering for its
+	// own installations.
+	Apps []App
 }
 
 // ManifestApp is a GitHub App registered from a manifest.
@@ -159,6 +171,14 @@ type Server struct {
 	sarifs    []SARIFUpload
 	requests  []Request
 	failures  []*Failure
+
+	apps             map[int64]*appState
+	installations    map[int64]*Installation
+	nextInstallation int64
+	repoSecrets      map[string]map[string]string
+	repoVars         map[string]map[string]string
+	orgSecrets       map[string]map[string]*OrgItem
+	orgVars          map[string]map[string]*OrgItem
 }
 
 // NewUnstarted returns a fake that Start starts.
@@ -182,9 +202,17 @@ func NewUnstarted(cfg Config) *Server {
 	mux.HandleFunc("PATCH /repos/{owner}/{repo}/check-runs/{id}", s.repoAuth(s.updateCheckRun))
 	mux.HandleFunc("GET /repos/{owner}/{repo}/check-runs/{id}", s.repoAuth(s.getCheckRun))
 	mux.HandleFunc("POST /repos/{owner}/{repo}/code-scanning/sarifs", s.repoAuth(s.uploadSARIF))
-	mux.HandleFunc("GET /repos/{owner}/{repo}/installation", s.appAuth(s.ourRepo(s.repoInstallation)))
-	mux.HandleFunc("POST /app/installations/{id}/access_tokens", s.appAuth(s.installationToken))
 	mux.HandleFunc("POST /app-manifests/{code}/conversions", s.convertManifest)
+
+	if s.appsMode() {
+		s.initApps()
+		s.routeApps(mux)
+		mux.HandleFunc("GET /repos/{owner}/{repo}/installation", s.jwtAuth(s.appRepoInstallation))
+		mux.HandleFunc("POST /app/installations/{id}/access_tokens", s.jwtAuth(s.appInstallationToken))
+	} else {
+		mux.HandleFunc("GET /repos/{owner}/{repo}/installation", s.appAuth(s.ourRepo(s.repoInstallation)))
+		mux.HandleFunc("POST /app/installations/{id}/access_tokens", s.appAuth(s.installationToken))
+	}
 
 	s.handler = s.record(mux)
 
@@ -305,7 +333,12 @@ func notef(w http.ResponseWriter, format string, args ...any) {
 // takeFailure must be called with mu held.
 func (s *Server) takeFailure(r *http.Request) *Failure {
 	for i, f := range s.failures {
-		if (f.Method == "" || f.Method == r.Method) && strings.HasPrefix(r.URL.Path, f.PathPrefix) {
+		matches := strings.HasPrefix(r.URL.Path, f.PathPrefix)
+		if f.Path != "" {
+			matches = r.URL.Path == f.Path
+		}
+
+		if (f.Method == "" || f.Method == r.Method) && matches {
 			f.Times--
 			if f.Times <= 0 {
 				s.failures = slices.Delete(s.failures, i, i+1)

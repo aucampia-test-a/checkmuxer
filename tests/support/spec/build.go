@@ -18,7 +18,7 @@ import (
 	"testing"
 )
 
-var binary, repoRoot, coverDir string
+var binary, ghStubDir, repoRoot, coverDir string
 
 // CoverDirVar names the directory, an absolute path, that a checkmuxer built
 // for coverage writes its coverage data to; unset, it isn't built for
@@ -63,6 +63,17 @@ func Build() (func(), error) {
 		return nil, fmt.Errorf("go build: %w\n%s", err, output)
 	}
 
+	ghStubDir = filepath.Join(dir, "ghstub")
+
+	stub := exec.CommandContext(context.Background(), "go", "build", "-o", filepath.Join(ghStubDir, "gh"), "./tests/support/spec/ghstub")
+	stub.Dir = repoRoot
+
+	if output, err := stub.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(dir)
+
+		return nil, fmt.Errorf("go build the gh stub: %w\n%s", err, output)
+	}
+
 	return func() { _ = os.RemoveAll(dir) }, nil
 }
 
@@ -74,8 +85,11 @@ func readSources(t *testing.T) {
 	t.Helper()
 
 	sourcesRead.Do(func() {
-		if err := walkSources(repoRoot); err != nil {
-			t.Fatalf("reading the sources: %v", err)
+		// The gh stub is built from tests, which the walk leaves out.
+		for _, root := range []string{repoRoot, filepath.Join(repoRoot, "tests", "support", "spec", "ghstub")} {
+			if err := walkSources(root); err != nil {
+				t.Fatalf("reading the sources: %v", err)
+			}
 		}
 	})
 }
@@ -102,3 +116,6 @@ func walkSources(root string) error {
 		return err
 	})
 }
+
+// Binary is the checkmuxer the spec tests run, as they run it.
+func Binary() string { return binary }
