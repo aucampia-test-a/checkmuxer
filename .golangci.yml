@@ -114,8 +114,12 @@ linters:
           msg: change files through the github app session, such as s.removeFile
         - pattern: ^atomicfile\.WriteFile$
           msg: change files through the github app session, such as s.removeFile
-        - pattern: ^ghapp\.(WriteNewKeyFile|ReplaceKeyFile|RecordFile\.Save)$
+        - pattern: ^ghapp\.(WriteNewKeyFile|ReplaceKeyFile|LockedRecord\.Save)$
           msg: write key files and the App record through the github app session, s.writeKeyFile, s.replaceKeyFile or s.saveRecord
+        # A record read anywhere else is one a command can decide from before
+        # it holds the lock, as create and setup once did.
+        - pattern: ^ghapp\.(ReadRecord|LockRecord)$
+          msg: open the App record through the github app session, s.openRecord or s.lockRecord, before deciding anything from it
         - pattern: ^ghapp\.Keyring\.(Set|Delete)$
           msg: change the keyring through the github app session, s.keyringSet or s.keyringDelete
         - pattern: ^exec\.Command(Context)?$
@@ -166,12 +170,12 @@ linters:
         path: (_test\.go$|^tests/)
         text: "^ruleguard: "
       # forbidigo's refusals are for the github app commands only, whose files
-      # are internal/cli/app_*.go, and not their session's own files. The
-      # reporting commands, the fake and the tests write their state and run
-      # their commands directly.
+      # are internal/cli/app_*.go and github.go, where setup is, and not their
+      # session's own files. The reporting commands, the fake and the tests
+      # write their state and run their commands directly.
       - linters:
           - forbidigo
-        path-except: ^internal/cli/app_[^/]+\.go$
+        path-except: ^internal/cli/(app_[^/]+|github)\.go$
       - linters:
           - forbidigo
         path: ^internal/cli/app_(session|gh)\.go$
