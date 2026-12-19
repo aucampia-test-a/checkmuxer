@@ -433,6 +433,9 @@ match, marks keys held by nothing as orphaned, with the `key forget` command,
 and links the app's private keys page, where GitHub lists the keys by the same
 fingerprint. It changes nothing on GitHub.
 
+- **`--owner OWNER`**: the app's owner, needed when the record has more than
+  one app.
+
 ## github app key rotate
 
 ```console
@@ -454,6 +457,8 @@ until it is deleted on GitHub.
 It refuses an orphaned key, a key nothing holds, and, with store `none`, to
 guess the key without `--key`.
 
+- **`--owner OWNER`**: the app's owner, needed when the record has more than
+  one app.
 - **`--key FINGERPRINT`**: the key to replace. Defaults to the stored key, or
   the organization's with store `org`.
 - **`--key-file PATH`**: the new key.
@@ -469,6 +474,10 @@ Drops an orphaned key from the record, once it is deleted on the app's
 private keys page; no API can check that it is. It refuses a key the record
 doesn't have, the stored key, a key still held, and a key a repository that
 can't be read may hold.
+
+- **`--owner OWNER`**: the app's owner, needed when the record has more than
+  one app.
+- **`--key FINGERPRINT`**: the orphaned key to forget.
 
 ## github app setup
 
@@ -489,6 +498,8 @@ registered, a key of store `none` is written to the default `file` path, and it
 prints the `install` command that finishes the job. Without a repository it only
 creates the app, and `none` is refused.
 
+- **`--owner ORG`**, **`--name NAME`**, **`--key-file PATH`**: as for
+  `create`.
 - **`--key-store none|org|file|keyring`**: as for `create`, plus `none`.
 
 ## github fake run
@@ -574,3 +585,27 @@ compared.
 - **`-q`, `--quiet`**: doesn't log each request the fake gets.
 
 A malformed `--repository`, `--head-sha` or `--fail` is a usage error.
+
+## Environment
+
+The environment the commands read, beside what reporting reads, which
+[`reporting.md`](reporting.md#environment) lists:
+
+- **`NO_COLOR`**, **`FORCE_COLOR`**, **`GITHUB_ACTIONS`**: whether to colour
+  the output, as [`--color`](#command-line) says. Under GitHub Actions,
+  `github fake run` also wraps the command's output in `::stop-commands::`.
+- **`MISE_TASK_NAME`**, **`npm_lifecycle_event`**: the default name of
+  `run`'s check run. Under mise, `begin --job-log auto` is `at-end`.
+- **`PATH`**: `github fake run` puts checkmuxer first on the command's.
+- **`GOCACHE`**: Go's build cache, so a binary `go run` built there is known
+  as one, and a command a `github app` command suggests starts `go run .`.
+- **`GH_HOST`**, **`GITHUB_SERVER_URL`**, **`GITHUB_API_URL`**: the
+  `github app` commands' server and API, as `--hostname` says.
+- **`GH_REPO`**: the repository `--current-repo` takes, as gh does.
+- **`BROWSER`**: the browser the `github app` commands open, as
+  `--no-browser` says.
+- **`XDG_DATA_HOME`**, **`HOME`**: the App record and key files are under
+  `$XDG_DATA_HOME/checkmuxer`, or `~/.local/share/checkmuxer` when
+  `XDG_DATA_HOME` is unset.
+- **`XDG_DOWNLOAD_DIR`**: where `--key-source new` and `key rotate` wait for
+  the key the browser downloads, or `~/Downloads` when it is unset.
