@@ -2,8 +2,6 @@ package cli
 
 import (
 	"errors"
-	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 
@@ -36,7 +34,7 @@ func (s *appSession) keysDir() string {
 func (s *appSession) storedKey(app *ghapp.App) (*ghapp.Key, error) {
 	switch app.KeyStore {
 	case ghapp.StoreFile:
-		key, err := ghapp.ReadKeyFile(app.KeyFile)
+		key, err := ghapp.ReadKeyFile(string(app.KeyFile))
 		if err != nil {
 			return nil, err
 		}
@@ -88,47 +86,5 @@ func (s *appSession) deleteKeyFile(key *ghapp.Key) error {
 		desc = "delete the new key's file"
 	}
 
-	return s.local(desc+", which only the secret is to hold", func() error {
-		return os.Remove(key.Path)
-	})
-}
-
-// writeFallbackKey writes a key that would otherwise be lost to the
-// default file path, or one beside it when that is taken.
-func (s *appSession) writeFallbackKey(owner string, key *ghapp.Key) (string, error) {
-	path := s.defaultKeyFile(owner)
-
-	for i := 1; ; i++ {
-		err := ghapp.WriteNewKeyFile(path, key.PEM)
-		if err == nil {
-			key.Path = path
-			fmt.Fprintf(s.env.Stderr, "Wrote the private key %s to %s, so it isn't lost.\n", key.Fingerprint, path)
-
-			return path, nil
-		}
-
-		if !errors.Is(err, os.ErrExist) || i > 100 {
-			return "", err
-		}
-
-		path = s.defaultKeyFile(owner) + "." + strconv.Itoa(i)
-	}
-}
-
-// sameFile says whether a and b name one file, also through an alias such
-// as a/./b or a symbolic link; paths that can't be read are compared
-// cleaned.
-func sameFile(a, b string) bool {
-	if a == "" || b == "" {
-		return a == b
-	}
-
-	ai, aerr := os.Stat(a)
-	bi, berr := os.Stat(b)
-
-	if aerr == nil && berr == nil {
-		return os.SameFile(ai, bi)
-	}
-
-	return filepath.Clean(a) == filepath.Clean(b)
+	return s.removeFile(desc+", which only the secret is to hold", string(key.Path))
 }

@@ -48,7 +48,10 @@ func (c *FifoCmd) Run(env *Env) error {
 	}
 
 	journal := state.Journal{Dir: cfg.JobDir()}
-	records, _ := journal.Read()
+	records, errs := journal.Read()
+	for _, e := range errs {
+		log.warning(c.Name + ": " + e.Error())
+	}
 
 	s := state.FindOpen(records, c.Name, state.CurrentScope(cfg.Scope).String())
 	if s == nil || !collectorRunning(s) {
@@ -109,6 +112,7 @@ func (sc *sessionContext) startCollector(env *Env, opened *state.Record, eval bo
 		return err
 	}
 
+	//nolint:gocritic // The collector outlives begin on purpose, in a session of its own.
 	cmd := exec.Command(exe, "collect", "--dir", sc.journal.Dir, "--key", opened.Key, "--scope", opened.Scope)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
@@ -189,14 +193,12 @@ func (sc *sessionContext) waitFor(key string, done func(*state.Session) bool) *s
 	deadline := time.Now().Add(createdWait)
 
 	for {
-		records, _ := sc.journal.Read()
-
-		s := state.FindByKey(records, key)
+		s := state.FindByKey(sc.read(), key)
 		if s == nil || done(s) || time.Now().After(deadline) {
 			return s
 		}
 
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond) //nolint:gocritic // A poll of at most createdWait, in a command a signal ends at once.
 	}
 }
 

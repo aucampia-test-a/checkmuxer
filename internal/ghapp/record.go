@@ -13,6 +13,9 @@ import (
 
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/sys/unix"
+
+	"github.com/aucampia/checkmuxer/internal/atomicfile"
+	"github.com/aucampia/checkmuxer/internal/lockfile"
 )
 
 // The key stores, as the App record's key_store gives them.
@@ -43,7 +46,7 @@ type App struct {
 	Slug      string      `yaml:"slug"`
 	ClientID  string      `yaml:"client_id"`
 	KeyStore  string      `yaml:"key_store"`
-	KeyFile   string      `yaml:"key_file,omitempty"`
+	KeyFile   KeyPath     `yaml:"key_file,omitempty"`
 	Keys      []*KeyEntry `yaml:"keys"`
 }
 
@@ -170,13 +173,13 @@ func LockRecord(ctx context.Context, path string, waiting func()) (*RecordFile, 
 		return nil, err
 	}
 
-	lock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	lock, err := lockfile.Open(path + ".lock")
 	if err != nil {
 		return nil, err
 	}
 
 	for first := true; ; first = false {
-		err := flock(lock, unix.LOCK_EX|unix.LOCK_NB)
+		err := lockfile.Flock(lock, unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			break
 		}
@@ -204,15 +207,6 @@ func LockRecord(ctx context.Context, path string, waiting func()) (*RecordFile, 
 	return f, nil
 }
 
-func flock(f *os.File, how int) error {
-	for {
-		err := unix.Flock(int(f.Fd()), how)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
 // Close releases the lock.
 func (f *RecordFile) Close() error {
 	if f.lock == nil {
@@ -237,7 +231,7 @@ func (f *RecordFile) Save() error {
 		return err
 	}
 
-	return writeAtomic(f.Path, data)
+	return atomicfile.WriteFile(f.Path, data)
 }
 
 func (f *RecordFile) read() error {
@@ -255,30 +249,4 @@ func (f *RecordFile) read() error {
 	}
 
 	return nil
-}
-
-// writeAtomic writes data to path, mode 0600, through a temporary file in
-// the same directory renamed into place.
-func writeAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-
-	defer os.Remove(tmp.Name()) //nolint:errcheck // Gone once renamed.
-
-	if _, err := tmp.Write(data); err != nil {
-		return errors.Join(err, tmp.Close())
-	}
-
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-
-	return os.Rename(tmp.Name(), path)
 }

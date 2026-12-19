@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -147,7 +146,7 @@ func (s *appSession) deleteApp(rec *ghapp.RecordFile, app *ghapp.App, removeCred
 	if err := s.local("delete the app "+app.Slug+" from the App record", func() error {
 		rec.Record.Remove(app)
 
-		return rec.Save()
+		return s.saveRecord(rec)
 	}); err != nil {
 		return err
 	}
@@ -228,20 +227,11 @@ func (s *appSession) keptForDelete(app *ghapp.App, cause error) error {
 func (s *appSession) deleteStoredKey(app *ghapp.App) error {
 	switch app.KeyStore {
 	case ghapp.StoreFile:
-		return s.local("delete the stored key "+app.KeyFile, func() error {
-			err := os.Remove(app.KeyFile)
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-
-			return err
-		})
+		return s.removeFileIfAny("delete the stored key "+string(app.KeyFile), string(app.KeyFile))
 	case ghapp.StoreKeyring:
 		account := s.keyringAccount(app)
 
-		return s.local("delete the stored key from the system keyring, "+ghapp.KeyringService+" "+account, func() error {
-			return ghapp.Keyring{}.Delete(account)
-		})
+		return s.keyringDelete("delete the stored key from the system keyring, "+ghapp.KeyringService+" "+account, account)
 	}
 
 	return nil

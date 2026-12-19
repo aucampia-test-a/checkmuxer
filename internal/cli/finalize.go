@@ -31,7 +31,7 @@ func (c *FinalizeCmd) Run(env *Env) error {
 			}
 		}
 
-		records, _ = sc.journal.Read()
+		records = sc.read()
 		runs := state.CheckRuns(records)
 
 		for _, cr := range runs {

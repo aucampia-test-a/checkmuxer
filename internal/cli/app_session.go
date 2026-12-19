@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -243,6 +244,69 @@ func (s *appSession) local(desc string, run func() error) error {
 	s.making(desc)
 
 	return run()
+}
+
+// removeFile deletes the file at path, as a change on this computer.
+func (s *appSession) removeFile(desc, path string) error {
+	return s.local(desc, func() error { return os.Remove(path) })
+}
+
+// removeFileIfAny is removeFile, for a file that may already be gone.
+func (s *appSession) removeFileIfAny(desc, path string) error {
+	return s.local(desc, func() error {
+		err := os.Remove(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	})
+}
+
+// writeKeyFile writes pem to a new key file at path, as a change on this
+// computer.
+func (s *appSession) writeKeyFile(desc, path string, pem []byte) error {
+	return s.local(desc, func() error { return ghapp.WriteNewKeyFile(path, pem) })
+}
+
+// replaceKeyFile puts pem at path in place of the key file there, as a
+// change on this computer.
+func (s *appSession) replaceKeyFile(desc, path string, pem []byte) error {
+	return s.local(desc, func() error { return ghapp.ReplaceKeyFile(path, pem) })
+}
+
+// writeFallbackKey writes a key that would otherwise be lost to the
+// default file path, or one beside it when that is taken.
+func (s *appSession) writeFallbackKey(owner string, key *ghapp.Key) (string, error) {
+	path := s.defaultKeyFile(owner)
+
+	for i := 1; ; i++ {
+		err := ghapp.WriteNewKeyFile(path, key.PEM)
+		if err == nil {
+			key.Path = ghapp.KeyPath(path)
+			fmt.Fprintf(s.env.Stderr, "Wrote the private key %s to %s, so it isn't lost.\n", key.Fingerprint, path)
+
+			return path, nil
+		}
+
+		if !errors.Is(err, os.ErrExist) || i > 100 {
+			return "", err
+		}
+
+		path = s.defaultKeyFile(owner) + "." + strconv.Itoa(i)
+	}
+}
+
+// keyringSet puts key in the system keyring as account, as a change on this
+// computer.
+func (s *appSession) keyringSet(desc, account string, key *ghapp.Key) error {
+	return s.local(desc, func() error { return ghapp.Keyring{}.Set(account, key) })
+}
+
+// keyringDelete deletes account's key from the system keyring, as a change
+// on this computer.
+func (s *appSession) keyringDelete(desc, account string) error {
+	return s.local(desc, func() error { return ghapp.Keyring{}.Delete(account) })
 }
 
 // making says a change on this computer is being made, and counts it.
