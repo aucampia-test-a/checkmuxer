@@ -2,10 +2,12 @@ package capture_test
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/aucampia/checkmuxer/internal/capture"
@@ -18,11 +20,11 @@ func TestTeeCopiesAndLogs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s", "log")
 
 	var out bytes.Buffer
-	if err := capture.Tee(strings.NewReader("a\nb\nno newline"), &out, path); err != nil {
-		t.Fatal(err)
+	if outErr, logErr := capture.Tee(strings.NewReader("a\nb\nno newline"), &out, path); outErr != nil || logErr != nil {
+		t.Fatal(outErr, logErr)
 	}
 
-	logged, _ := os.ReadFile(path)
+	logged := readFile(t, path)
 	if out.String() != "a\nb\nno newline" || string(logged) != "a\nb\nno newline\n" {
 		t.Errorf("out = %q, log = %q", out.String(), logged)
 	}
@@ -39,13 +41,15 @@ func TestTeesInParallelKeepLinesWhole(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			var out bytes.Buffer
-			_ = capture.Tee(strings.NewReader(strings.Repeat(line, 50)), &out, path)
+			if outErr, logErr := capture.Tee(strings.NewReader(strings.Repeat(line, 50)), &out, path); outErr != nil || logErr != nil {
+				t.Error(outErr, logErr)
+			}
 		})
 	}
 
 	wg.Wait()
 
-	logged, _ := os.ReadFile(path)
+	logged := readFile(t, path)
 	for i, l := range strings.Split(strings.TrimSuffix(string(logged), "\n"), "\n") {
 		if l+"\n" != line {
 			t.Fatalf("line %d is %d bytes, want whole lines", i, len(l))
@@ -58,9 +62,33 @@ func TestTeeWithAnUnwritableLogStillCopies(t *testing.T) {
 
 	var out bytes.Buffer
 
-	err := capture.Tee(strings.NewReader("kept\n"), &out, "/dev/null/log")
-	if err == nil || out.String() != "kept\n" {
-		t.Errorf("err = %v, out = %q", err, out.String())
+	outErr, logErr := capture.Tee(strings.NewReader("kept\n"), &out, "/dev/null/log")
+	if outErr != nil || logErr == nil || out.String() != "kept\n" {
+		t.Errorf("outErr = %v, logErr = %v, out = %q", outErr, logErr, out.String())
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, syscall.EPIPE }
+
+func TestTeeWithAFailingOutStillLogs(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "log")
+
+	outErr, logErr := capture.Tee(strings.NewReader("one\ntwo\n"), failingWriter{}, path)
+	if !errors.Is(outErr, syscall.EPIPE) || logErr != nil {
+		t.Errorf("outErr = %v, logErr = %v", outErr, logErr)
+	}
+
+	logged, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(logged) != "one\ntwo\n" {
+		t.Errorf("log = %q", logged)
 	}
 }
 
@@ -68,7 +96,9 @@ func TestReadTailStartsAtALine(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "log")
-	_ = os.WriteFile(path, []byte("first line\nsecond\nthird\n"), 0o600)
+	if err := os.WriteFile(path, []byte("first line\nsecond\nthird\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	tail := runner.NewTail(100, 1000)
 	if err := capture.ReadTail(path, 12, tail); err != nil {
@@ -83,4 +113,15 @@ func TestReadTailStartsAtALine(t *testing.T) {
 	if err := capture.ReadTail(path+".missing", 10, empty); err != nil || empty.String() != "" {
 		t.Errorf("missing log: %v, %q", err, empty.String())
 	}
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return data
 }

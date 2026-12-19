@@ -57,8 +57,10 @@ func (c Collector) Run() error {
 		wg.Go(func() {
 			defer fifo.Close()
 
-			errs[i] = drain(fifo, writerNoFail{s.Echo}, log, &stopping)
+			echo := &writerNoFail{w: s.Echo}
+			drainErr := drain(fifo, echo, log, &stopping)
 			log.Flush()
+			errs[i] = errors.Join(drainErr, log.Err(), echo.err)
 		})
 	}
 
@@ -96,7 +98,7 @@ func openFIFO(path string) (*os.File, error) {
 
 // drain copies from the FIFO to echo and log until stopping is set and a
 // read finds nothing more.
-func drain(fifo *os.File, echo, log io.Writer, stopping *atomic.Bool) error {
+func drain(fifo *os.File, echo *writerNoFail, log *LineLog, stopping *atomic.Bool) error {
 	buf := make([]byte, 32*1024)
 
 	for {
@@ -106,8 +108,8 @@ func drain(fifo *os.File, echo, log io.Writer, stopping *atomic.Bool) error {
 
 		n, err := fifo.Read(buf)
 		if n > 0 {
-			_, _ = echo.Write(buf[:n])
-			_, _ = log.Write(buf[:n])
+			echo.put(buf[:n])
+			log.put(buf[:n])
 
 			continue
 		}

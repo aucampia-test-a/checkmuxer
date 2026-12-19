@@ -69,7 +69,11 @@ func TestScopeRoundTrips(t *testing.T) {
 func TestScopeStale(t *testing.T) {
 	t.Parallel()
 
-	host, _ := os.Hostname()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	current := state.CurrentScope("")
 
 	if current.Start == "" {
@@ -85,6 +89,7 @@ func TestScopeStale(t *testing.T) {
 		{"leader restarted", state.Scope{SID: current.SID, Start: current.Start + "0", Host: host}, true},
 		{"leader gone", state.Scope{SID: 1 << 22, Start: "1", Host: host}, true},
 		{"another host", state.Scope{SID: 1 << 22, Start: "1", Host: host + "-other"}, false},
+		{"host unknown", state.Scope{SID: 1 << 22, Start: "1"}, false},
 		{"CHECKMUXER_SCOPE", state.Scope{Override: "x", Host: host}, false},
 		{"start unknown", state.Scope{SID: 1 << 22, Host: host}, false},
 	}
@@ -110,7 +115,11 @@ func TestLockExcludes(t *testing.T) {
 	go func() {
 		u, err := j.Lock()
 		if err == nil {
-			u()
+			err = u()
+		}
+
+		if err != nil {
+			t.Error(err)
 		}
 
 		close(got)
@@ -122,6 +131,9 @@ func TestLockExcludes(t *testing.T) {
 	default:
 	}
 
-	unlock()
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+
 	<-got
 }

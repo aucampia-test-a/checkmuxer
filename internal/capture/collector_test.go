@@ -2,10 +2,12 @@ package capture_test
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -57,8 +59,13 @@ func write(t *testing.T, path, text string) {
 		t.Fatal(err)
 	}
 
-	_, _ = f.WriteString(text)
-	_ = f.Close()
+	if _, err := f.WriteString(text); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCollectorReadsEverythingAcrossPausesAndWriters(t *testing.T) {
@@ -90,7 +97,7 @@ func TestCollectorReadsEverythingAcrossPausesAndWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	logged, _ := os.ReadFile(logPath)
+	logged := readFile(t, logPath)
 	if out.String() != "one\ntwo, no newline" || errOut.String() != "warn\n" {
 		t.Errorf("echoed %q and %q", out.String(), errOut.String())
 	}
@@ -130,5 +137,40 @@ func TestCollectorStopsWhenItsScopeIsGone(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the collector didn't stop when its scope was gone")
+	}
+}
+
+func TestCollectorFailsWhenItCantWriteTheLog(t *testing.T) {
+	t.Parallel()
+
+	// Every write to /dev/full fails with ENOSPC, as on a full disk.
+	if _, err := os.Stat("/dev/full"); err != nil {
+		t.Skip("no /dev/full here")
+	}
+
+	fifos := mkfifos(t, "stdout")
+
+	var out syncBuffer
+
+	stop := make(chan struct{})
+	done := make(chan error)
+
+	go func() {
+		done <- capture.Collector{
+			Streams: []capture.Stream{{FIFO: fifos[0], Echo: &out}},
+			Log:     "/dev/full",
+			Stop:    stop,
+		}.Run()
+	}()
+
+	write(t, fifos[0], "lost\n")
+	close(stop)
+
+	if err := <-done; !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("err = %v, want ENOSPC", err)
+	}
+
+	if out.String() != "lost\n" {
+		t.Errorf("echoed %q", out.String())
 	}
 }

@@ -98,11 +98,11 @@ func TestGitHubAppKeyRotateGivesTheNewKeyToEveryHolder(t *testing.T) {
 		wantRepoCreds(t, w, repo, spec.UserAppID, spec.UserAppSlug, spec.UserAppClientID, w.Keys[2])
 	}
 
-	if got, _ := os.ReadFile(keyFile); string(got) != w.Keys[2].KeyPEM {
+	if got := readFile(t, keyFile); got != w.Keys[2].KeyPEM {
 		t.Error("the stored key isn't the new one")
 	}
 
-	if info, _ := os.Stat(keyFile); info == nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(keyFile); err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("the stored key's mode = %v", info)
 	}
 
@@ -316,6 +316,14 @@ func TestGitHubAppCurrentRepo(t *testing.T) {
 	res = spec.Checkmuxer(t, opts, "github", "app", "install", "--current-repo")
 	wantExit(t, res, 1)
 	wantContains(t, "stderr", res.Stderr, "origin, upstream", "gh repo set-default", "--repo OWNER/NAME")
+
+	// A default that can't be read isn't taken for none.
+	failing := opts
+	failing.Env = opts.Env.With("CHECKMUXER_SPEC_GH_DEFAULT_REPO_ERROR", "could not read the git config")
+
+	res = spec.Checkmuxer(t, failing, "github", "app", "install", "--current-repo")
+	wantExit(t, res, 1)
+	wantContains(t, "stderr", res.Stderr, "default repository", "could not read the git config")
 
 	opts.Env = opts.Env.With("CHECKMUXER_SPEC_GH_DEFAULT_REPO", spec.UserRepo)
 

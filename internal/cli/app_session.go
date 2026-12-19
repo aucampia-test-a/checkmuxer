@@ -235,16 +235,40 @@ func (s *appSession) ghChange(c ghCmd) error {
 // --apply it only says it would.
 func (s *appSession) local(desc string, run func() error) error {
 	if !s.apply {
-		fmt.Fprintf(s.env.Stdout, "  would: %s\n", desc)
+		s.describe(desc)
 
 		return nil
 	}
 
+	s.making(desc)
+
+	return run()
+}
+
+// making says a change on this computer is being made, and counts it.
+func (s *appSession) making(desc string) {
 	fmt.Fprintf(s.env.Stdout, "  %s\n", doing(desc))
 
 	s.changes++
+}
 
-	return run()
+// describe says what a dry run would do on this computer, for a change
+// that has nothing to run until the steps before it are made.
+func (s *appSession) describe(desc string) {
+	fmt.Fprintf(s.env.Stdout, "  would: %s\n", desc)
+}
+
+// changeRecord changes the App record in memory, which can't fail; without
+// --apply it only says it would.
+func (s *appSession) changeRecord(desc string, change func()) {
+	if !s.apply {
+		s.describe(desc)
+
+		return
+	}
+
+	s.making(desc)
+	change()
 }
 
 // cmd is a checkmuxer github app command, run the way checkmuxer was.
@@ -505,7 +529,11 @@ func (s *appSession) currentRepo() (string, string, error) {
 	}
 
 	if s.lookup("GH_REPO") == "" {
-		def, _ := s.gh.read(s.ctx, gh("repo", "set-default", "--view"))
+		def, err := s.gh.read(s.ctx, gh("repo", "set-default", "--view"))
+		if err != nil {
+			return "", "", fmt.Errorf("finding the working directory's default repository: %w", err)
+		}
+
 		if strings.TrimSpace(string(def)) == "" {
 			if remotes := s.githubRemotes(u.Host); len(remotes) > 1 {
 				return "", "", fmt.Errorf("the working directory's repository has %d remotes on %s (%s) and no default; "+

@@ -129,11 +129,11 @@ func (sc *sessionContext) startCollector(env *Env, opened *state.Record, eval bo
 	}
 
 	pid := cmd.Process.Pid
-	_ = cmd.Process.Release()
+	if err := cmd.Process.Release(); err != nil {
+		sc.warnf("could not release the collector process: %v", err)
+	}
 
-	host, _ := os.Hostname()
-
-	return sc.journal.Append(state.Record{Event: state.EventCollector, Key: opened.Key, PID: pid, Host: host})
+	return sc.journal.Append(state.Record{Event: state.EventCollector, Key: opened.Key, PID: pid, Host: state.Hostname()})
 }
 
 // fileOf hands a stream to a child as is, which only works for a file. A
@@ -151,9 +151,7 @@ func collectorRunning(s *state.Session) bool {
 		return false
 	}
 
-	host, _ := os.Hostname()
-
-	return s.CollectorHost != host || unix.Kill(s.CollectorPID, 0) == nil
+	return !state.OnThisHost(s.CollectorHost) || unix.Kill(s.CollectorPID, 0) == nil
 }
 
 // waitForCollector waits for the session's opening begin to start its
@@ -174,7 +172,7 @@ func (sc *sessionContext) stopCollector(s *state.Session) {
 		return
 	}
 
-	if host, _ := os.Hostname(); s.CollectorHost == host {
+	if state.OnThisHost(s.CollectorHost) {
 		if err := unix.Kill(s.CollectorPID, unix.SIGTERM); err != nil && err != unix.ESRCH {
 			sc.warnf("could not stop the collector: %v", err)
 		}
@@ -229,7 +227,9 @@ func (c *BeginCmd) printEval(env *Env, sc *sessionContext, s *state.Session) {
 		fmt.Fprintf(&b, "trap %s EXIT\n", shellQuote(selfCommand()+" end "+shellWord(c.Name)+` "$?"`))
 	}
 
-	_, _ = io.WriteString(env.Stdout, b.String())
+	if _, err := io.WriteString(env.Stdout, b.String()); err != nil {
+		sc.warnf("could not print the shell code for --eval, so the shell won't run end: %v", err)
+	}
 }
 
 // selfCommand is how a shell runs this checkmuxer: by name when that finds
