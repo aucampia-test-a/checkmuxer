@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,8 +37,9 @@ const (
 
 // appFlags are the flags every `github app` command takes.
 type appFlags struct {
-	Hostname string `help:"The GitHub server, as gh's --hostname. Defaults to GH_HOST, then the remote of the working directory's repository with --current-repo or --current-org, then gh's default host." placeholder:"HOST"`
-	Verbose  bool   `help:"Also show the commands and calls that only read."                                                                                                                                short:"v"`
+	Hostname string  `help:"The GitHub server, as gh's --hostname. Defaults to GH_HOST, then the remote of the working directory's repository with --current-repo or --current-org, then gh's default host." placeholder:"HOST"`
+	DataDir  *string `help:"The directory of the App record and key files. Defaults to CHECKMUXER_DATA_DIR, then $XDG_DATA_HOME/checkmuxer, then ~/.local/share/checkmuxer." placeholder:"DIR"`
+	Verbose  bool    `help:"Also show the commands and calls that only read."                                                                                                                                short:"v"`
 }
 
 // appSession is one run of a `github app` command.
@@ -54,15 +57,16 @@ type appSession struct {
 	limits *github.RateLimits
 	echo   echoer
 	// self is how checkmuxer was run, to start the commands it suggests.
-	self string
-	host string
-	// hostArg says the host goes in suggested commands as --hostname.
-	hostArg bool
+	self    string
+	host    string
 	server  string
 	apiURL  string
 	login   string
 	scopes  []string
 	dataDir string
+	// dataDirArg says the data directory goes in suggested commands as
+	// --data-dir, since it isn't the default one.
+	dataDirArg bool
 
 	steps []string
 	done  int
@@ -429,10 +433,13 @@ func (s *appSession) changeRecord(desc string, change func()) {
 	change()
 }
 
-// cmd is a checkmuxer github app command, run the way checkmuxer was.
+// cmd is a checkmuxer github app command, run the way checkmuxer was,
+// with the host and data directory the session uses, so that it acts on
+// the same server and App record wherever it is run.
 func (s *appSession) cmd(args string) string {
-	if s.hostArg {
-		args += " --hostname " + s.host
+	args += " --hostname " + s.host
+	if s.dataDirArg {
+		args += " --data-dir " + shellWord(s.dataDir)
 	}
 
 	return s.self + " github app " + args
@@ -530,10 +537,6 @@ func (s *appSession) resolveHost(repoHint string) error {
 		host = s.lookup("GH_HOST")
 	}
 
-	// A host neither GH_HOST nor gh's default gives goes in the commands it
-	// suggests, so they reach the same server.
-	s.hostArg = host == "" && repoHint != "" || s.flags.Hostname != ""
-
 	if host == "" {
 		host = repoHint
 	}
@@ -568,19 +571,184 @@ func (s *appSession) resolveHost(repoHint string) error {
 		return err
 	}
 
-	dir := s.lookup("XDG_DATA_HOME")
-	if dir == "" {
-		home := s.lookup("HOME")
-		if home == "" {
-			return errors.New("neither XDG_DATA_HOME nor HOME is set")
-		}
+	return s.resolveDataDir()
+}
 
-		dir = filepath.Join(home, ".local", "share")
+// resolveDataDir finds the directory of the App record and key files, as
+// an absolute path, so it doesn't depend on the working directory.
+func (s *appSession) resolveDataDir() error {
+	// The paths are joined as text, not with filepath.Join, which would
+	// drop a ".." before physicalPath resolves the symlink before it.
+	sep := string(filepath.Separator)
+
+	fromEnv := s.lookup("CHECKMUXER_DATA_DIR")
+	if xdg := s.lookup("XDG_DATA_HOME"); fromEnv == "" && xdg != "" {
+		fromEnv = xdg + sep + "checkmuxer"
 	}
 
-	s.dataDir = filepath.Join(dir, "checkmuxer")
+	home := s.lookup("HOME")
+
+	var def string
+	if home != "" {
+		def = home + sep + ".local" + sep + "share" + sep + "checkmuxer"
+	}
+
+	dir := cmp.Or(fromEnv, def)
+
+	if given := s.flags.DataDir; given != nil {
+		if *given == "" {
+			return errors.New("--data-dir is empty")
+		}
+
+		dir = *given
+	}
+
+	if dir == "" {
+		return errors.New("none of --data-dir, CHECKMUXER_DATA_DIR, XDG_DATA_HOME and HOME is set")
+	}
+
+	abs, err := physicalPath(dir)
+	if err != nil {
+		return fmt.Errorf("the data directory %s: %w", dir, err)
+	}
+
+	s.dataDir = abs
+	// Suggested commands leave --data-dir out only when they would find
+	// the same directory without it, from any directory.
+	s.dataDirArg = fromEnv != "" || !filepath.IsAbs(home)
+	if !s.dataDirArg {
+		// A default that can't be resolved isn't the directory in use.
+		// Nor is one that goes through a symlink, which can lead
+		// somewhere else when followed from another directory, as
+		// /proc/self/cwd does.
+		// Nor one with a "..", which cleaning away can hide the symlink
+		// before.
+		physDef, err := physicalPath(def)
+		s.dataDirArg = err != nil || abs != physDef || physDef != filepath.Clean(def) ||
+			slices.Contains(strings.Split(def, sep), "..")
+	}
 
 	return nil
+}
+
+// procMagicLink is a link of /proc that names a directory of a process by
+// where it is now, such as /proc/self/cwd, not by a path that holds.
+var procMagicLink = regexp.MustCompile(`^/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/(cwd|root|exe|fd(/[0-9]+)?)$`)
+
+// leadsToProcLink is the link of /proc that path is, or that a chain of
+// symlinks from it, of any hop, leads to.
+func leadsToProcLink(path string) (string, bool) {
+	for range 40 {
+		if procMagicLink.MatchString(path) {
+			return path, true
+		}
+
+		if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return "", false
+		}
+
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", false
+		}
+
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+
+		path = filepath.Clean(target)
+	}
+
+	return "", false
+}
+
+// physicalPath is dir as the system finds it, as an absolute path with
+// its symlinks resolved: a relative one is taken from the working
+// directory, and each ".." from the directory the part before it resolves
+// to, rather than by dropping that part, which under a symlink names
+// another parent. The parts that don't exist yet are kept as they are.
+func physicalPath(dir string) (string, error) {
+	// Parts resolved one at a time each get the system's limits on symlinks
+	// and on length to themselves, so the system is asked about the whole
+	// path, as given, as well.
+	if _, err := os.Stat(dir); errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENAMETOOLONG) {
+		return "", err
+	}
+
+	if !filepath.IsAbs(dir) {
+		// The system's directory, not os.Getwd's, which takes $PWD when it
+		// names the same directory, through a bind mount perhaps, whose
+		// parent is another.
+		wd, err := syscall.Getwd()
+		if err != nil {
+			return "", err
+		}
+
+		dir = wd + string(filepath.Separator) + dir
+	}
+
+	resolved := string(filepath.Separator)
+	exists := true
+
+	for part := range strings.SplitSeq(dir, string(filepath.Separator)) {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			// The system follows ".." only out of a directory that is there.
+			if !exists {
+				return "", fmt.Errorf("%s doesn't exist, so %s can't be followed out of it", resolved, part)
+			}
+
+			// And only one the system lets through.
+			if _, err := os.Stat(resolved + string(filepath.Separator) + part); err != nil {
+				return "", err
+			}
+
+			resolved = filepath.Dir(resolved)
+
+			continue
+		}
+
+		resolved = filepath.Join(resolved, part)
+
+		if !exists {
+			continue
+		}
+
+		_, err := os.Lstat(resolved)
+		if errors.Is(err, os.ErrNotExist) {
+			exists = false
+
+			continue
+		}
+
+		if err != nil {
+			return "", err
+		}
+
+		if link, ok := leadsToProcLink(resolved); ok {
+			return "", fmt.Errorf("%s leads to %s, a link of /proc that leads elsewhere when followed from another process or mount", resolved, link)
+		}
+
+		r, err := filepath.EvalSymlinks(resolved)
+		if err != nil {
+			return "", err
+		}
+
+		// The system goes through nothing but a directory, so a ".." after
+		// a file names no directory at all. It is asked about the path
+		// as it is, since r can name what a symlink doesn't lead to.
+		if info, err := os.Stat(resolved); err != nil {
+			return "", err
+		} else if !info.IsDir() {
+			return "", fmt.Errorf("%s isn't a directory", r)
+		}
+
+		resolved = r
+	}
+
+	return resolved, nil
 }
 
 const ghAuthSuccess = "success"
@@ -648,18 +816,18 @@ func (s *appSession) requireAdminOrg(why string) error {
 		return nil
 	}
 
-	return adminOrgError(why)
+	return s.adminOrgError(why)
 }
 
-func adminOrgError(why string) error {
-	return fmt.Errorf("%s needs the admin:org scope on gh's token; run: gh auth refresh -s admin:org", why)
+func (s *appSession) adminOrgError(why string) error {
+	return fmt.Errorf("%s needs the admin:org scope on gh's token; run: gh auth refresh --hostname %s -s admin:org", why, s.host)
 }
 
 // orgCallError turns a refusal for want of admin:org into the command that
 // fixes it.
-func orgCallError(err error, why string) error {
+func (s *appSession) orgCallError(err error, why string) error {
 	if needsAdminOrg(err) {
-		return adminOrgError(why)
+		return s.adminOrgError(why)
 	}
 
 	return err

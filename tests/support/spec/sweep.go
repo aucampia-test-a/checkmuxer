@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -15,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/mattn/go-shellwords"
 
 	"github.com/aucampia/checkmuxer/internal/githubfake"
 )
@@ -40,7 +43,13 @@ type SweepCase struct {
 	// Exit is what the command exits with without a fault: 0, or 1 in a
 	// world it refuses.
 	Exit int
+	// secondHost says the world's host is reached only by --hostname, as
+	// OnSecondHost makes it.
+	secondHost bool
 }
+
+// onSecondHost ends the name of a case on the second host.
+const onSecondHost = ", on a second host"
 
 // The failures the sweep makes at each changing request.
 const (
@@ -72,10 +81,16 @@ func Sweep(t *testing.T, cases []SweepCase, known map[string]string) {
 	sweep := newKnownRuns(t, known)
 
 	for _, c := range cases {
-		t.Run(c.Name, func(t *testing.T) {
-			t.Parallel()
-			sweepCase(t, c, sweep)
-		})
+		on := c
+		on.Name += onSecondHost
+		on.secondHost = true
+
+		for _, c := range []SweepCase{c, on} {
+			t.Run(c.Name, func(t *testing.T) {
+				t.Parallel()
+				sweepCase(t, c, sweep)
+			})
+		}
 	}
 }
 
@@ -100,21 +115,40 @@ func newKnownRuns(t *testing.T, known map[string]string) *knownRuns {
 	k := &knownRuns{known: known, made: map[string]bool{}, swept: map[string]bool{}}
 
 	t.Cleanup(func() {
-		k.mu.Lock()
-		defer k.mu.Unlock()
-
-		for _, key := range slices.Sorted(maps.Keys(known)) {
-			run, _ := splitKnown(key)
-			c, _, _ := strings.Cut(run, " | ")
-
-			// Root makes no read-only fault, as the sweeps' faults say.
-			if k.swept[c] && !k.made[run] && (os.Geteuid() != 0 || !strings.Contains(run, " | "+faultReadOnly+" ")) {
-				t.Errorf("%q is listed as a known failure, but no run has that name", key)
-			}
+		for _, problem := range k.unmade() {
+			t.Error(problem)
 		}
 	})
 
 	return k
+}
+
+// unmade lists the known failures a case that was swept, on either host,
+// made no run for.
+func (k *knownRuns) unmade() []string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	var problems []string
+
+	for _, key := range slices.Sorted(maps.Keys(k.known)) {
+		run, _ := splitKnown(key)
+		c, fault, _ := strings.Cut(run, " | ")
+
+		// Root makes no read-only fault, as the sweeps' faults say.
+		if os.Geteuid() == 0 && strings.HasPrefix(fault, faultReadOnly+" ") {
+			continue
+		}
+
+		// A known failure is shared by its case's run on each host.
+		for _, on := range []string{c, c + onSecondHost} {
+			if k.swept[on] && !k.made[on+" | "+fault] {
+				problems = append(problems, fmt.Sprintf("%q is listed as a known failure, but no run on %q has that name", key, on))
+			}
+		}
+	}
+
+	return problems
 }
 
 // makes says case c makes the runs named.
@@ -136,6 +170,10 @@ func (k *knownRuns) makes(c string, runs []string) {
 func (k *knownRuns) judge(t *testing.T, name string, problems []string) {
 	t.Helper()
 
+	// A case on the second host breaks what it does on the first, so they
+	// share their known failures.
+	run := strings.Replace(name, onSecondHost+" | ", " | ", 1)
+
 	byRule := map[string][]string{}
 
 	for _, p := range problems {
@@ -144,14 +182,14 @@ func (k *knownRuns) judge(t *testing.T, name string, problems []string) {
 	}
 
 	for _, key := range slices.Sorted(maps.Keys(k.known)) {
-		run, rule := splitKnown(key)
-		if run == name && len(byRule[rule]) == 0 {
+		knownRun, rule := splitKnown(key)
+		if knownRun == run && len(byRule[rule]) == 0 {
 			t.Errorf("%q is listed as a known failure (%s), but doesn't break %s now: take it off the list", name, k.known[key], rule)
 		}
 	}
 
 	for _, rule := range slices.Sorted(maps.Keys(byRule)) {
-		if why, ok := k.known[name+" | "+rule]; ok {
+		if why, ok := k.known[run+" | "+rule]; ok {
 			t.Logf("known failure (%s):\n  %s", why, strings.Join(byRule[rule], "\n  "))
 		} else {
 			t.Errorf("%s breaks %s:\n  %s", name, rule, strings.Join(byRule[rule], "\n  "))
@@ -211,6 +249,8 @@ func sweepCase(t *testing.T, c SweepCase, sweep *knownRuns) {
 	}
 
 	problems := tagged("B8", otherAppsLeftAlone(t, w, c.App, before, base))
+	problems = append(problems, tagged("B14", onTheHost(t, w, 0))...)
+	problems = append(problems, tagged("B14", hintsOnTheServer(w, res))...)
 	if res.ExitCode == 0 {
 		problems = append(problems, c.succeeded(t, w, before)...)
 	} else {
@@ -372,14 +412,33 @@ func (c SweepCase) sweepFault(t *testing.T, f fault, base snapshot) []string {
 		problems = append(problems, tagged("B1", keptStillAtRateLimit(w, files, after.files, res))...)
 	}
 
+	problems = append(problems, tagged("B14", onTheHost(t, w, 0))...)
+	problems = append(problems, tagged("B14", hintsOnTheServer(w, res))...)
+	ran := len(w.GHRuns(t))
+
 	if res.ExitCode == 0 {
 		return append(problems, c.finished(t, w, before, after, base, "exits 0 despite the fault")...)
 	}
 
 	// Running it again, the command the output names or the same one,
-	// finishes the job.
-	again := c.run(t, w, c.nextArgs(res, args))
+	// from outside any repository, finishes the job, on the same host.
+	// The command the output names is run as it is printed, with nothing
+	// in the environment to tell it the host or the data directory.
+	next, named := c.suggestedArgs(res)
+
+	var again Result
+
+	if named {
+		problems = append(problems, tagged("B14", sameServer(w, next))...)
+		again = c.run(t, w.Bare(t), next)
+		problems = append(problems, tagged("B14", bareHomeUntouched(t, w))...)
+	} else {
+		again = c.run(t, w.Elsewhere(t), args)
+	}
+
 	end := w.snapshot(t)
+
+	problems = append(problems, tagged("B14", onTheHost(t, w, ran))...)
 
 	// Running it again mustn't touch another app's credentials either.
 	problems = append(problems, tagged("B8", otherAppsLeftAlone(t, w, c.App, before, end))...)
@@ -455,7 +514,12 @@ func (c SweepCase) world(t *testing.T) (*AppWorld, []string) {
 		t.Fatal(err)
 	}
 
-	return w, c.Setup(t, w)
+	args := c.Setup(t, w)
+	if c.secondHost {
+		args = w.OnSecondHost(args)
+	}
+
+	return w, args
 }
 
 // run runs the command with args in w, logging what it printed.
@@ -479,14 +543,105 @@ func (c SweepCase) run(t *testing.T, w *AppWorld, args []string) Result {
 	return res
 }
 
-// suggested is a command the output suggests that makes changes, in
-// backquotes or on a line of its own.
-var suggested = regexp.MustCompile("(?:`|^[ \t]+)\\S*checkmuxer github app ([^`\n]*--apply[^`\n]*)")
+// hintsIn are the arguments, after `github app`, of each command a line
+// prints in backquotes or on a line of its own, as a shell takes them: the
+// executable can be quoted, and so can a path with a backquote.
+func hintsIn(line string) [][]string {
+	line = strings.TrimRight(line, "\r\n")
+	starts := []int{}
+
+	if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+		starts = append(starts, 0)
+	}
+
+	for i, ch := range line {
+		if ch == '`' {
+			starts = append(starts, i+1)
+		}
+	}
+
+	var (
+		out  [][]string
+		next int
+	)
+
+	for _, start := range starts {
+		// A backquote inside a command found isn't the start of another.
+		if start < next {
+			continue
+		}
+
+		end := spanEnd(line[start:])
+
+		// Words a shell can't split aren't a command.
+		words, err := shellwords.Parse(line[start : start+end])
+		if err != nil {
+			continue
+		}
+
+		if len(words) > 3 && path.Base(words[0]) == "checkmuxer" && words[1] == "github" && words[2] == "app" {
+			out = append(out, words[3:])
+			next = start + end
+		}
+	}
+
+	return out
+}
+
+// printedHints are the arguments of every `github app` command the output
+// prints, whether it is to be run or not.
+func printedHints(res Result) [][]string {
+	var out [][]string
+
+	for _, text := range []string{res.Stderr, res.Stdout} {
+		for line := range strings.Lines(text) {
+			out = append(out, hintsIn(line)...)
+		}
+	}
+
+	return out
+}
+
+// hintsOnTheServer checks "Suggested commands act on the same server"
+// (B14) of every command the output prints, not only the one that is run
+// next.
+func hintsOnTheServer(w *AppWorld, res Result) []string {
+	var problems []string
+
+	for _, hint := range printedHints(res) {
+		problems = append(problems, sameServer(w, hint)...)
+	}
+
+	return slices.Compact(slices.Sorted(slices.Values(problems)))
+}
+
+// suggestedWords are the arguments of a command that makes changes, which
+// a line suggests.
+func suggestedWords(line string) ([]string, bool) {
+	for _, hint := range hintsIn(line) {
+		if slices.Contains(hint, "--apply") {
+			return hint, true
+		}
+	}
+
+	return nil, false
+}
 
 // nextArgs are the arguments of the command a failed run's output names to
-// finish the job, or else of the same command. A command named for after a
-// required user action isn't one.
+// finish the job, or else of the same command.
 func (c SweepCase) nextArgs(res Result, args []string) []string {
+	if next, ok := c.suggestedArgs(res); ok {
+		return next
+	}
+
+	return args
+}
+
+// suggestedArgs are the arguments of the command a failed run's output
+// names to finish the job, and whether it names one, which it does even
+// when they are those of the run. A command named for after a required
+// user action isn't one.
+func (c SweepCase) suggestedArgs(res Result) ([]string, bool) {
 	for _, out := range []string{res.Stderr, res.Stdout} {
 		afterAction := false
 
@@ -495,60 +650,114 @@ func (c SweepCase) nextArgs(res Result, args []string) []string {
 				continue
 			}
 
-			if m := suggested.FindStringSubmatch(line); m != nil && !afterAction && !strings.Contains(line, requiredAction) {
-				return shellFields(m[1])
+			if words, ok := suggestedWords(line); ok && !afterAction && !strings.Contains(line, requiredAction) {
+				return words, true
 			}
 
 			afterAction = strings.HasPrefix(line, requiredAction)
 		}
 	}
 
-	return args
+	return nil, false
 }
 
 const requiredAction = "Required user action:"
 
-// shellFields splits a command line as a POSIX shell does, for words that
-// are plain, single-quoted or backslash-escaped.
-func shellFields(line string) []string {
-	var (
-		out    []string
-		word   strings.Builder
-		inWord bool
-		quoted bool
-	)
+// spanEnd is where the shell words at the start of text end: at a
+// backquote that isn't in single quotes or escaped.
+func spanEnd(text string) int {
+	quoted := false
 
-	for i := 0; i < len(line); i++ {
-		ch := line[i]
-
-		switch {
-		case quoted && ch == '\'':
-			quoted = false
+	for i := 0; i < len(text); i++ {
+		switch ch := text[i]; {
 		case quoted:
-			word.WriteByte(ch)
+			quoted = ch != '\''
 		case ch == '\'':
-			quoted, inWord = true, true
-		case ch == '\\' && i+1 < len(line):
+			quoted = true
+		case ch == '\\':
 			i++
-			word.WriteByte(line[i])
-			inWord = true
-		case ch == ' ' || ch == '\t':
-			if inWord {
-				out = append(out, word.String())
-				word.Reset()
-				inWord = false
-			}
-		default:
-			word.WriteByte(ch)
-			inWord = true
+		case ch == '`':
+			return i
 		}
 	}
 
-	if inWord {
-		out = append(out, word.String())
+	return len(text)
+}
+
+// onTheHost checks "Suggested commands act on the same server" (B14):
+// every gh command the world's runs made, from the one numbered from on,
+// went to the world's host, the one --hostname names or else GH_HOST, but
+// `gh auth status` without --hostname, which looks for the host.
+func onTheHost(t *testing.T, w *AppWorld, from int) []string {
+	t.Helper()
+
+	var problems []string
+
+	for _, r := range w.GHRuns(t)[from:] {
+		host, named := r.GHHost, false
+
+		for i, a := range r.Args[:max(len(r.Args)-1, 0)] {
+			if a == "--hostname" || a == "-h" {
+				host, named = r.Args[i+1], true
+			}
+		}
+
+		if !named && strings.HasPrefix(r.Line(), "gh auth status") {
+			continue
+		}
+
+		if host != AppHost {
+			problems = append(problems, fmt.Sprintf("%s ran against %q, not %s", r.Line(), host, AppHost))
+		}
 	}
 
-	return out
+	return problems
+}
+
+// bareHomeUntouched checks that a command run with nothing but its own
+// words to go by left the HOME it was given empty, and so didn't act on the
+// default data directory instead of the world's.
+func bareHomeUntouched(t *testing.T, w *AppWorld) []string {
+	t.Helper()
+
+	var problems []string
+
+	err := filepath.WalkDir(w.BareHome(), func(path string, _ fs.DirEntry, err error) error {
+		if err == nil && path != w.BareHome() {
+			problems = append(problems, fmt.Sprintf("running the suggested command as printed wrote %s, outside the world's data directory", path))
+		}
+
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return problems
+}
+
+// sameServer checks that a suggested command's arguments name the world's
+// host and data directory, which the run's own environment may not give.
+func sameServer(w *AppWorld, args []string) []string {
+	var problems []string
+
+	for flag, want := range map[string]string{"--hostname": AppHost, "--data-dir": w.DataDir()} {
+		got := ""
+
+		for i, a := range args[:max(len(args)-1, 0)] {
+			if a == flag {
+				got = args[i+1]
+			}
+		}
+
+		if got != want {
+			problems = append(problems, fmt.Sprintf("the suggested command %q has %s %q, not %q", strings.Join(args, " "), flag, got, want))
+		}
+	}
+
+	slices.Sort(problems)
+
+	return problems
 }
 
 // stoppedAtRateLimit checks "A rate limit stops the session" (B1): the

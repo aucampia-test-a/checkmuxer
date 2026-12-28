@@ -263,6 +263,21 @@ func TestSweepFindsTheCommandTheOutputNames(t *testing.T) {
 			Result{Stdout: "Required user action: once it is deleted there, drop it with:\n  checkmuxer github app key forget --apply\n"},
 			same,
 		},
+		{
+			"with a quoted executable",
+			Result{Stderr: "run `'/tmp/a b/checkmuxer' github app key rotate --apply` next"},
+			[]string{"key", "rotate", "--apply"},
+		},
+		{
+			"with a backquote in a quoted path",
+			Result{Stderr: "run `checkmuxer github app key rotate --apply --data-dir '/tmp/a`b'` next"},
+			[]string{"key", "rotate", "--apply", "--data-dir", "/tmp/a`b"},
+		},
+		{
+			"with a command in a quoted path",
+			Result{Stderr: "run `checkmuxer github app key rotate --data-dir '/tmp/`checkmuxer github app delete --apply`'` next"},
+			same,
+		},
 		{"without --apply", Result{Stderr: "Delete it first with `checkmuxer github app delete --owner acme`"}, same},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -270,6 +285,68 @@ func TestSweepFindsTheCommandTheOutputNames(t *testing.T) {
 
 			if got := (SweepCase{}).nextArgs(tt.res, same); strings.Join(got, "|") != strings.Join(tt.want, "|") {
 				t.Errorf("nextArgs = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSweepSeesARetryThatRepeatsTheArguments(t *testing.T) {
+	t.Parallel()
+
+	res := Result{Stderr: "run `checkmuxer github app install --apply` again"}
+
+	if got, ok := (SweepCase{}).suggestedArgs(res); !ok || strings.Join(got, "|") != "install|--apply" {
+		t.Errorf("suggestedArgs = %q, %v, want the command named", got, ok)
+	}
+
+	if got, ok := (SweepCase{}).suggestedArgs(Result{Stderr: "checkmuxer: failed"}); ok {
+		t.Errorf("suggestedArgs = %q, true, want none", got)
+	}
+}
+
+func TestSweepReadsEveryPrintedCommand(t *testing.T) {
+	t.Parallel()
+
+	res := Result{
+		Stdout: "Required user action: drop it with:\n\n  /tmp/x/checkmuxer github app key forget --key K --apply\n",
+		Stderr: "see `checkmuxer github app delete --owner acme` or `checkmuxer github app key list`",
+	}
+
+	var got []string
+	for _, h := range printedHints(res) {
+		got = append(got, strings.Join(h, " "))
+	}
+
+	want := "delete --owner acme|key list|key forget --key K --apply"
+	if strings.Join(got, "|") != want {
+		t.Errorf("printedHints = %q, want %q", got, want)
+	}
+}
+
+func TestHintsOnTheServer(t *testing.T) {
+	t.Parallel()
+
+	w := &AppWorld{dataDir: "/tmp/a b/data"}
+	good := "--hostname " + AppHost + " --data-dir '/tmp/a b/data'"
+
+	for _, tt := range []struct {
+		name   string
+		stderr string
+		want   int // the problems
+	}{
+		{"none printed", "checkmuxer: failed", 0},
+		{"on the server", "run `checkmuxer github app key list " + good + "`", 0},
+		{"without the host", "run `checkmuxer github app key list --data-dir '/tmp/a b/data'`", 1},
+		{"without the data directory", "run `checkmuxer github app key list --hostname " + AppHost + "`", 1},
+		{"on another data directory", "run `checkmuxer github app key list --hostname " + AppHost + " --data-dir /tmp/other`", 1},
+		{"a second one wrong", "run `checkmuxer github app key list " + good + "` or `checkmuxer github app delete --owner acme`", 2},
+		{"a flag without its value", "run `checkmuxer github app key list --hostname " + AppHost + " --data-dir`", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := hintsOnTheServer(w, Result{Stderr: tt.stderr}); len(got) != tt.want {
+				t.Errorf("hintsOnTheServer = %q, want %d problems", got, tt.want)
 			}
 		})
 	}
@@ -583,5 +660,26 @@ func TestReportingSweepJobScriptWritesExitCodesUnderAPathWithASpace(t *testing.T
 		if got, err := os.ReadFile(filepath.Join(exits, step)); err != nil || string(got) != want {
 			t.Errorf("step %s's exit code = %q, %v, want %q", step, got, err, want)
 		}
+	}
+}
+
+func TestKnownRunsUnmadeOnEitherHost(t *testing.T) {
+	t.Parallel()
+
+	known := map[string]string{"c | 500 at PUT /x | B5": "bug"}
+	k := &knownRuns{known: known, made: map[string]bool{}, swept: map[string]bool{}}
+
+	k.makes("c", []string{"c | base", "c | 500 at PUT /x"})
+	k.makes("c"+onSecondHost, []string{"c" + onSecondHost + " | base"})
+
+	got := k.unmade()
+	if len(got) != 1 || !strings.Contains(got[0], onSecondHost) {
+		t.Errorf("unmade = %q, want the second host's run alone", got)
+	}
+
+	k.makes("c"+onSecondHost, []string{"c" + onSecondHost + " | 500 at PUT /x"})
+
+	if got := k.unmade(); len(got) != 0 {
+		t.Errorf("unmade = %q, want none", got)
 	}
 }
