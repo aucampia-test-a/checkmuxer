@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/aucampia/checkmuxer/internal/githubfake"
 	"github.com/aucampia/checkmuxer/tests/support/spec"
 )
 
@@ -445,4 +446,389 @@ func TestGitHubAppCreateHoldsTheRecordThroughTheBrowserFlow(t *testing.T) {
 	if apps := reg.World.Record(t); len(apps) != 1 || apps[0].ID != spec.NewAppID {
 		t.Errorf("record = %+v", apps)
 	}
+}
+
+// B5: when the key file --key-file names can't be written, the key goes to
+// the default path, and the command the output names puts it at the path
+// asked for once it can be written.
+func TestGitHubAppCreateRunAgainPutsTheKeyInTheKeyFileAsked(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in a read-only directory")
+	}
+
+	dir := filepath.Join(t.TempDir(), "keys")
+	if err := os.Mkdir(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+
+	keyFile := filepath.Join(dir, "app.pem")
+
+	reg := spec.StartRegistration(t, spec.AppUser, "User", "create", "--key-file", keyFile, "--apply")
+	res := reg.Finish(t)
+	wantExit(t, res, 1)
+
+	m := regexp.MustCompile(`github app (create [^\n]*--apply)`).FindStringSubmatch(res.Stderr)
+	if m == nil {
+		t.Fatalf("stderr names no create command:\n%s", res.Stderr)
+	}
+
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	again := reg.World.App(t, strings.Fields(m[1])...)
+	wantExit(t, again, 0)
+
+	if got := readFile(t, keyFile); got != spec.Keys(t)[3].KeyPEM {
+		t.Errorf("%s doesn't hold the app's key", keyFile)
+	}
+
+	if apps := reg.World.Record(t); len(apps) != 1 || apps[0].KeyStore != "file" || apps[0].KeyFile != keyFile {
+		t.Errorf("record = %+v", apps)
+	}
+
+	if _, err := os.Stat(reg.World.UserKeyFile()); !os.IsNotExist(err) {
+		t.Errorf("the key written to %s so it wasn't lost is still there: %v", reg.World.UserKeyFile(), err)
+	}
+}
+
+// B5: a create stopped after it wrote the key file, which then wrote the
+// key beside it so it wasn't lost, takes the key file it wrote when run
+// again, keeping the app's other keys; a key file holding another key is
+// still never written over.
+func TestGitHubAppCreateRunAgainTakesTheKeyFileItWrote(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		key  int
+		// fifo makes the key file a FIFO with no writer, which a read
+		// would wait on for ever.
+		fifo bool
+		// readable makes the key file readable by others.
+		readable bool
+		exit     int
+		refusal  string
+	}{
+		{"the app's key", 0, false, false, 0, ""},
+		{"another key", 1, false, false, 1, "is never written over"},
+		{"a FIFO", 0, true, false, 1, "is never written over"},
+		{"the app's key, readable by others", 0, false, true, 1, "others can read it"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			w := spec.NewAppWorld(t, spec.WorldOptions{})
+			keyFile := w.UserKeyFile()
+			fallback := keyFile + ".1"
+
+			if err := os.MkdirAll(filepath.Dir(keyFile), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(fallback, []byte(w.Keys[0].KeyPEM), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if tt.fifo {
+				if err := syscall.Mkfifo(keyFile, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(keyFile, []byte(w.Keys[tt.key].KeyPEM), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if tt.readable {
+				if err := os.Chmod(keyFile, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			record := spec.AppRecord(spec.AppUser, "user", spec.UserAppID, spec.UserAppSlug, spec.UserAppClientID, "file", fallback,
+				spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[0]), Stored: true},
+				spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[2]), Orphaned: true})
+			w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: file\n    keys:\n", 1))
+
+			res := w.App(t, "create", "--key-store", "file", "--apply")
+			wantExit(t, res, tt.exit)
+
+			if tt.exit != 0 {
+				wantContains(t, "stderr", res.Stderr, tt.refusal)
+
+				if _, err := os.Stat(fallback); err != nil {
+					t.Errorf("the fallback key file is gone: %v", err)
+				}
+
+				return
+			}
+
+			apps := w.Record(t)
+			if len(apps) != 1 || apps[0].KeyFile != keyFile || len(apps[0].Keys) != 2 ||
+				!apps[0].Keys[0].Stored || apps[0].Keys[1].Fingerprint != spec.Fingerprint(t, w.Keys[2]) || !apps[0].Keys[1].Orphaned {
+				t.Errorf("record = %+v", apps)
+			}
+
+			wantLacks(t, "record", readFile(t, w.RecordPath()), "unfinished")
+
+			if _, err := os.Stat(fallback); !os.IsNotExist(err) {
+				t.Errorf("%s is still there: %v", fallback, err)
+			}
+		})
+	}
+}
+
+// B13: create run again for an app it left unfinished writes over the
+// organization's secret only when the App record says that create set it;
+// one that something else set meanwhile is left alone.
+func TestGitHubAppCreateRunAgainLeavesAnotherAppsSecret(t *testing.T) {
+	t.Parallel()
+
+	w := spec.NewAppWorld(t, spec.WorldOptions{})
+	fallback := filepath.Join(w.DataDir(), "keys", spec.AppHost, spec.AppOrg+".private-key.pem")
+
+	if err := os.MkdirAll(filepath.Dir(fallback), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(fallback, []byte(w.Keys[1].KeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	record := spec.AppRecord(spec.AppOrg, "organization", spec.OrgAppID, spec.OrgAppSlug, spec.OrgAppClientID, "file", fallback,
+		spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[1]), Stored: true})
+	w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: org\n    keys:\n", 1))
+
+	other := githubfake.OrgItem{Value: w.Keys[3].KeyPEM, Visibility: "selected"}
+	w.Fake.SetOrgSecret(spec.AppOrg, spec.SecretKey, other)
+
+	res := w.App(t, "create", "--owner", spec.AppOrg, "--key-store", "org", "--apply")
+	wantExit(t, res, 1)
+	wantContains(t, "stderr", res.Stderr, "which --key-store org would write over")
+
+	if sec, _ := w.Fake.OrgSecret(spec.AppOrg, spec.SecretKey); sec.Value != other.Value {
+		t.Errorf("%s's secret was written over", spec.AppOrg)
+	}
+}
+
+// B5: create run again for an app it left unfinished, whose complete
+// credentials install --org gave the organization meanwhile, whichever store
+// it was unfinished in, leaves them visible to the repositories they are;
+// partial credentials are the unfinished app's only for the store it was
+// putting the key in.
+func TestGitHubAppCreateRunAgainKeepsWhatTheOrganizationsCredentialsReach(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name       string
+		unfinished string
+		// partial leaves the organization's secret out.
+		partial bool
+		exit    int
+	}{
+		{"complete, unfinished in org", "org", false, 0},
+		{"complete, unfinished in file", "file", false, 0},
+		{"complete, unfinished in keyring", "keyring", false, 0},
+		{"partial, unfinished in org", "org", true, 0},
+		{"partial, unfinished in file", "file", true, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			w := spec.NewAppWorld(t, spec.WorldOptions{})
+			fallback := filepath.Join(w.DataDir(), "keys", spec.AppHost, spec.AppOrg+".private-key.pem")
+
+			if err := os.MkdirAll(filepath.Dir(fallback), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(fallback, []byte(w.Keys[1].KeyPEM), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			holders := []string{spec.AppOrg}
+			if tt.partial {
+				holders = nil
+			}
+
+			record := spec.AppRecord(spec.AppOrg, "organization", spec.OrgAppID, spec.OrgAppSlug, spec.OrgAppClientID, "file", fallback,
+				spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[1]), Stored: true, Holders: holders})
+			w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: "+tt.unfinished+"\n    keys:\n", 1))
+
+			if !tt.partial {
+				w.Fake.SetOrgSecret(spec.AppOrg, spec.SecretKey, githubfake.OrgItem{Value: w.Keys[1].KeyPEM, Visibility: "all"})
+			}
+
+			for name, v := range spec.AppVarValues(t, spec.OrgAppID, spec.OrgAppSlug, spec.OrgAppClientID, w.Keys[1]) {
+				w.Fake.SetOrgVariable(spec.AppOrg, name, githubfake.OrgItem{Value: v, Visibility: "all"})
+			}
+
+			if tt.partial {
+				w.Fake.DeleteOrgVariable(spec.AppOrg, spec.VarFingerprint)
+			}
+
+			res := w.App(t, "create", "--owner", spec.AppOrg, "--key-store", "org", "--apply")
+			wantExit(t, res, tt.exit)
+
+			if tt.exit != 0 {
+				wantContains(t, "stderr", res.Stderr, "which --key-store org would write over")
+
+				return
+			}
+
+			if !tt.partial {
+				if sec, _ := w.Fake.OrgSecret(spec.AppOrg, spec.SecretKey); sec.Visibility != "all" {
+					t.Errorf("%s's secret is visible to %s, not all", spec.AppOrg, sec.Visibility)
+				}
+
+				for _, name := range spec.AppVars() {
+					if v, _ := w.Fake.OrgVariable(spec.AppOrg, name); v.Visibility != "all" {
+						t.Errorf("%s's %s is visible to %s, not all", spec.AppOrg, name, v.Visibility)
+					}
+				}
+			}
+
+			if apps := w.Record(t); len(apps) != 1 || apps[0].KeyStore != "org" || apps[0].KeyFile != "" {
+				t.Errorf("record = %+v", apps)
+			}
+
+			if _, err := os.Stat(fallback); !os.IsNotExist(err) {
+				t.Errorf("%s is still there: %v", fallback, err)
+			}
+		})
+	}
+}
+
+// B5: create run again that sets the organization's secret and then fails
+// lists what it did, and records that the secret is the app's and that org is
+// the store being finished, whichever store the app was unfinished in, so
+// running it once more finishes rather than refusing the secret as another
+// app's.
+func TestGitHubAppCreateRunAgainTwiceFinishes(t *testing.T) {
+	t.Parallel()
+
+	for _, unfinished := range []string{"org", "file", "keyring"} {
+		t.Run("unfinished in "+unfinished, func(t *testing.T) {
+			t.Parallel()
+
+			w := spec.NewAppWorld(t, spec.WorldOptions{})
+			fallback := filepath.Join(w.DataDir(), "keys", spec.AppHost, spec.AppOrg+".private-key.pem")
+
+			if err := os.MkdirAll(filepath.Dir(fallback), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(fallback, []byte(w.Keys[1].KeyPEM), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			record := spec.AppRecord(spec.AppOrg, "organization", spec.OrgAppID, spec.OrgAppSlug, spec.OrgAppClientID, "file", fallback,
+				spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[1]), Stored: true})
+			w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: "+unfinished+"\n    keys:\n", 1))
+
+			w.Fake.Fail(githubfake.Failure{Method: http.MethodPost, Path: "/orgs/acme/actions/variables", Times: 1, Status: http.StatusInternalServerError})
+
+			args := []string{"create", "--owner", spec.AppOrg, "--key-store", "org", "--apply"}
+			first := w.App(t, args...)
+			wantExit(t, first, 1)
+
+			// B4: it lists what it did and what it didn't.
+			wantContains(t, "stderr", first.Stderr, "Stopped part way.\n",
+				"Partly done:\n  - store its key in key store org\n",
+				"Not done:\n  - record the app with key store org\n  - delete the key file "+fallback+"\n")
+
+			res := w.App(t, args...)
+			wantExit(t, res, 0)
+
+			if sec, _ := w.Fake.OrgSecret(spec.AppOrg, spec.SecretKey); sec.Value != w.Keys[1].KeyPEM {
+				t.Errorf("%s's secret doesn't hold the app's key", spec.AppOrg)
+			}
+
+			if apps := w.Record(t); len(apps) != 1 || apps[0].KeyStore != "org" {
+				t.Errorf("record = %+v", apps)
+			}
+		})
+	}
+}
+
+// B4: create run again for an unfinished app stops before it changes
+// anything when the App record can't be written, rather than set the
+// organization's secret and lose the record of it.
+func TestGitHubAppCreateRunAgainStopsWhenTheRecordCantBeWritten(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in a read-only directory")
+	}
+
+	w := spec.NewAppWorld(t, spec.WorldOptions{})
+	fallback := filepath.Join(w.DataDir(), "keys", spec.AppHost, spec.AppOrg+".private-key.pem")
+
+	if err := os.MkdirAll(filepath.Dir(fallback), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(fallback, []byte(w.Keys[1].KeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	record := spec.AppRecord(spec.AppOrg, "organization", spec.OrgAppID, spec.OrgAppSlug, spec.OrgAppClientID, "file", fallback,
+		spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[1]), Stored: true})
+	w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: org\n    keys:\n", 1))
+
+	// The lock file is there, so the record's write fails rather than
+	// taking its lock.
+	if err := os.WriteFile(w.RecordPath()+".lock", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(w.DataDir(), 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(w.DataDir(), 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+
+	res := w.App(t, "create", "--owner", spec.AppOrg, "--key-store", "org", "--apply")
+	wantExit(t, res, 1)
+	wantContains(t, "stderr", res.Stderr, "can't write the App record")
+
+	if _, ok := w.Fake.OrgSecret(spec.AppOrg, spec.SecretKey); ok {
+		t.Errorf("%s's secret was set", spec.AppOrg)
+	}
+}
+
+// B4: create run again for an unfinished app whose recorded key file is a
+// FIFO stops, rather than wait on it for ever holding the App record's lock.
+func TestGitHubAppCreateRunAgainRefusesAFallbackThatIsAFIFO(t *testing.T) {
+	t.Parallel()
+
+	w := spec.NewAppWorld(t, spec.WorldOptions{})
+	fallback := filepath.Join(w.DataDir(), "keys", spec.AppHost, spec.AppOrg+".private-key.pem")
+
+	if err := os.MkdirAll(filepath.Dir(fallback), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syscall.Mkfifo(fallback, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	record := spec.AppRecord(spec.AppOrg, "organization", spec.OrgAppID, spec.OrgAppSlug, spec.OrgAppClientID, "file", fallback,
+		spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[1]), Stored: true})
+	w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: org\n    keys:\n", 1))
+
+	res := w.App(t, "create", "--owner", spec.AppOrg, "--key-store", "org", "--apply")
+	wantExit(t, res, 1)
+	wantContains(t, "stderr", res.Stderr, "is not a regular file")
 }
