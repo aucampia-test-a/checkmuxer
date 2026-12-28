@@ -6,9 +6,11 @@ import (
 )
 
 // InvokedAs is how to run checkmuxer again the way it was run, for the
-// commands it suggests: "go run ." for a binary go run built, arg0 as typed
-// otherwise, such as checkmuxer from PATH or ./checkmuxer. goCache is
-// $GOCACHE, if set.
+// commands it suggests: "go run ." for a binary go run built, which only
+// runs from the checkout since "go -C" would change the working directory
+// checkmuxer runs in, the absolute path of the executable, exe, for a path
+// such as ./checkmuxer, and arg0 as typed otherwise, such as checkmuxer
+// from PATH. goCache is $GOCACHE, if set.
 func InvokedAs(arg0, exe, goCache string) string {
 	if builtByGoRun(exe, goCache) {
 		return "go run ."
@@ -18,13 +20,25 @@ func InvokedAs(arg0, exe, goCache string) string {
 		return "checkmuxer"
 	}
 
+	if !filepath.IsAbs(arg0) && strings.ContainsRune(arg0, filepath.Separator) {
+		if filepath.IsAbs(exe) {
+			return shellWord(exe)
+		}
+
+		// Without the executable's path, arg0's directory as the system
+		// finds it. Not filepath.Dir, which drops a ".." with the part before it.
+		i := strings.LastIndexByte(arg0, filepath.Separator)
+		if dir, err := physicalPath(arg0[:i+1]); err == nil {
+			arg0 = filepath.Join(dir, arg0[i+1:])
+		}
+	}
+
 	return shellWord(arg0)
 }
 
 // builtByGoRun says whether exe is a binary go run built: in a temporary
 // go-buildNNN directory, or since Go 1.24 in the build cache, which is
-// $GOCACHE or a go-build directory in the user's cache directory. go run
-// doesn't say what it was given, so "." is how it is run in a checkout.
+// $GOCACHE or a go-build directory in the user's cache directory.
 func builtByGoRun(exe, goCache string) bool {
 	if exe == "" {
 		return false
