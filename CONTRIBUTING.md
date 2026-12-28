@@ -17,6 +17,7 @@ and how it is built is in [SPEC.md](./SPEC.md).
 - `tools/ruleguard/` — checkmuxer's own lint rules, which golangci-lint's
   `gocritic` runs, with their test cases in `testdata/`; a rule that is
   broken on purpose takes a `//nolint:gocritic` that says why.
+- `tools/branchcover/` — what measures the [branch coverage](#branch-coverage).
 - `tests/spec/` — the spec tests, with their helpers in
   `tests/support/spec/`.
 - `tests/integration/` — the integration tests, against real GitHub, with
@@ -43,11 +44,20 @@ Run `task --list` for every task. The everyday ones:
 - `task fix`: apply the automatic fixes for what `check` reports.
 - `task check`: run every static check without changing files.
 - `task test`: run the tests, writing coverage profiles to
-  `.cache/coverage/`, the spec tests' runs of checkmuxer included.
-- `task coverage`: run the tests, then report their coverage with
+  `.cache/coverage/`: `cover.out` for the code the tests run themselves,
+  `spec.out` for the binaries they run (the spec tests' checkmuxer and
+  `tools/branchcover`'s own), and `merged.out` for both, with the
+  [branch coverage](#branch-coverage) counts. Extra `go test` arguments go
+  after `--`, as in `task test -- -run TestName ./internal/cli`.
+- `task coverage`: run the tests, then report their statement coverage with
   [go-test-coverage](https://github.com/vladopajic/go-test-coverage), as
-  [`.testcoverage.yml`](.testcoverage.yml) configures. It reports even when
-  the tests fail, and fails then too.
+  [`.testcoverage.yml`](.testcoverage.yml) configures, and their branch
+  coverage with `coverage:branch`. It reports even when the tests fail, and
+  fails then too.
+- `task coverage:branch`: report the branch coverage of the profile the last
+  `task test` wrote, listing each branch never taken. It fails below its
+  threshold, 75%, which `BRANCH_REPORT` in [`Taskfile.yml`](Taskfile.yml)
+  sets.
 - `task validate`: `check`, then `coverage`. It runs no examples, and
   neither does CI.
 - `task examples`: run every example in [`examples/`](examples/) whose
@@ -62,6 +72,40 @@ Run `task --list` for every task. The everyday ones:
   [`examples/README.md`](examples/README.md).
 - `task test:integration`: run the
   [integration tests](#integration-tests) against real GitHub.
+
+## Branch coverage
+
+[`tools/branchcover`](tools/branchcover) measures it, over the unit and the
+spec tests together: whether each `if`, `switch`, `select` and loop went
+each way, whether each condition, those within `&&`, `||` and `!` included, was
+both true and false, and whether each value or type of a `case` matched. An `if`
+of a single condition counts once, by its condition.
+
+`task test` first has it type-check the packages and plan what to add to count
+these, and then builds with it as Go's `-toolexec`, which adds that to the
+copies of the sources that `go tool cover` reads. It never changes the sources
+themselves, and a source changed after the plan was made fails the build. The
+counts it adds are taken out of `cover.out` and `spec.out`, so statement
+coverage is as without it. The percentages `go test` itself prints have them in,
+and so are lower.
+
+The calls it adds can keep Go from inlining a function, so a test of how much
+one allocates, as with `testing.AllocsPerRun`, can fail under `task test` only.
+
+What can go only one way isn't counted: a condition that is a constant, a loop
+over a constant, an array or a literal, and what Go doesn't evaluate, such as
+the argument of `unsafe.Sizeof`.
+
+It can't tell everything:
+
+- A `case` value whose comparison panics looks as if it matched.
+- A loop that always runs for a reason that isn't in its `range`, as in
+  `for i := 0; i < 3; i++`, is listed as never skipped.
+- Generated files are left out.
+- A file for another system, such as `scope_darwin.go` on Linux, isn't
+  counted.
+- A checkmuxer killed before it exits loses its counts, so what it ran can
+  look missed.
 
 ## Integration tests
 
