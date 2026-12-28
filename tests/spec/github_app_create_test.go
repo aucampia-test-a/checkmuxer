@@ -783,47 +783,54 @@ func TestGitHubAppCreateRunAgainTwiceFinishes(t *testing.T) {
 func TestGitHubAppCreateRunAgainStopsWhenTheRecordCantBeWritten(t *testing.T) {
 	t.Parallel()
 
-	if os.Geteuid() == 0 {
-		t.Skip("root writes in a read-only directory")
-	}
+	for _, args := range [][]string{
+		{"create", "--owner", spec.AppOrg, "--key-store", "org"},
+		{"setup", "--owner", spec.AppOrg, "--repo", spec.OrgRepo, "--key-store", "org"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root writes in a read-only directory")
+			}
 
-	w := spec.NewAppWorld(t, spec.WorldOptions{})
-	fallback := filepath.Join(w.DataDir(), "keys", spec.AppHost, spec.AppOrg+".private-key.pem")
+			w := spec.NewAppWorld(t, spec.WorldOptions{})
+			fallback := filepath.Join(w.DataDir(), "keys", spec.AppHost, spec.AppOrg+".private-key.pem")
 
-	if err := os.MkdirAll(filepath.Dir(fallback), 0o700); err != nil {
-		t.Fatal(err)
-	}
+			if err := os.MkdirAll(filepath.Dir(fallback), 0o700); err != nil {
+				t.Fatal(err)
+			}
 
-	if err := os.WriteFile(fallback, []byte(w.Keys[1].KeyPEM), 0o600); err != nil {
-		t.Fatal(err)
-	}
+			if err := os.WriteFile(fallback, []byte(w.Keys[1].KeyPEM), 0o600); err != nil {
+				t.Fatal(err)
+			}
 
-	record := spec.AppRecord(spec.AppOrg, "organization", spec.OrgAppID, spec.OrgAppSlug, spec.OrgAppClientID, "file", fallback,
-		spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[1]), Stored: true})
-	w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: org\n    keys:\n", 1))
+			record := spec.AppRecord(spec.AppOrg, "organization", spec.OrgAppID, spec.OrgAppSlug, spec.OrgAppClientID, "file", fallback,
+				spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[1]), Stored: true})
+			w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: org\n    keys:\n", 1))
 
-	// The lock file is there, so the record's write fails rather than
-	// taking its lock.
-	if err := os.WriteFile(w.RecordPath()+".lock", nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+			// The lock file is there, so the record's write fails rather than
+			// taking its lock.
+			if err := os.WriteFile(w.RecordPath()+".lock", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
 
-	if err := os.Chmod(w.DataDir(), 0o500); err != nil {
-		t.Fatal(err)
-	}
+			if err := os.Chmod(w.DataDir(), 0o500); err != nil {
+				t.Fatal(err)
+			}
 
-	t.Cleanup(func() {
-		if err := os.Chmod(w.DataDir(), 0o700); err != nil {
-			t.Error(err)
-		}
-	})
+			t.Cleanup(func() {
+				if err := os.Chmod(w.DataDir(), 0o700); err != nil {
+					t.Error(err)
+				}
+			})
 
-	res := w.App(t, "create", "--owner", spec.AppOrg, "--key-store", "org", "--apply")
-	wantExit(t, res, 1)
-	wantContains(t, "stderr", res.Stderr, "can't write the App record")
+			res := w.App(t, append(args, "--no-browser", "--apply")...)
+			wantExit(t, res, 1)
+			wantContains(t, "stderr", res.Stderr, "can't write the App record")
 
-	if _, ok := w.Fake.OrgSecret(spec.AppOrg, spec.SecretKey); ok {
-		t.Errorf("%s's secret was set", spec.AppOrg)
+			if _, ok := w.Fake.OrgSecret(spec.AppOrg, spec.SecretKey); ok {
+				t.Errorf("%s's secret was set", spec.AppOrg)
+			}
+		})
 	}
 }
 
@@ -850,4 +857,169 @@ func TestGitHubAppCreateRunAgainRefusesAFallbackThatIsAFIFO(t *testing.T) {
 	res := w.App(t, "create", "--owner", spec.AppOrg, "--key-store", "org", "--apply")
 	wantExit(t, res, 1)
 	wantContains(t, "stderr", res.Stderr, "is not a regular file")
+}
+
+// create and setup stop before registering when the App record can't be
+// written, so no app is registered that nothing records.
+func TestGitHubAppCreateAndSetupStopWhenTheRecordCantBeWritten(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in a read-only directory")
+	}
+
+	for _, args := range [][]string{
+		{"create", "--key-store", "file"},
+		{"setup", "--repo", spec.UserRepo, "--key-store", "none"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			t.Parallel()
+
+			// The lock file is there, so the record's write fails rather
+			// than taking its lock.
+			w := spec.NewAppWorld(t, spec.WorldOptions{})
+			if err := os.MkdirAll(w.DataDir(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(w.RecordPath()+".lock", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Chmod(w.DataDir(), 0o500); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() {
+				if err := os.Chmod(w.DataDir(), 0o700); err != nil {
+					t.Error(err)
+				}
+			})
+
+			res := w.App(t, append(args, "--no-browser", "--apply")...)
+			wantExit(t, res, 1)
+			wantContains(t, "stderr", res.Stderr, "can't write the App record")
+			wantLacks(t, "stderr", res.Stderr, "registration page")
+		})
+	}
+}
+
+// B5: setup run again for an app left unfinished puts the key in the store
+// it was going to, not the default store none of a personal account's
+// repository, which would delete the only copy of the key on this computer,
+// then installs the app; asked for store none, it refuses.
+func TestGitHubAppSetupRunAgainFinishesInTheStoreItWasGoingTo(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		store []string
+		exit  int
+	}{
+		{"store left out", nil, 0},
+		{"store none", []string{"--key-store", "none"}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			w := spec.NewAppWorld(t, spec.WorldOptions{})
+			keyFile := w.UserKeyFile()
+			fallback := keyFile + ".1"
+
+			if err := os.MkdirAll(filepath.Dir(keyFile), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(fallback, []byte(w.Keys[0].KeyPEM), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			record := spec.AppRecord(spec.AppUser, "user", spec.UserAppID, spec.UserAppSlug, spec.UserAppClientID, "file", fallback,
+				spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[0]), Stored: true})
+			w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: file\n    keys:\n", 1))
+			w.Fake.Install(spec.UserAppID, spec.AppUser, "selected", spec.UserRepo)
+
+			res := w.App(t, append(append([]string{"setup", "--repo", spec.UserRepo}, tt.store...), "--no-browser", "--apply")...)
+			wantExit(t, res, tt.exit)
+
+			if tt.exit != 0 {
+				wantContains(t, "stderr", res.Stderr, "--key-store none would delete")
+
+				if got := readFile(t, fallback); got != w.Keys[0].KeyPEM {
+					t.Errorf("the key isn't in %s", fallback)
+				}
+
+				wantNoRepoCreds(t, w, spec.UserRepo)
+
+				return
+			}
+
+			if got := readFile(t, keyFile); got != w.Keys[0].KeyPEM {
+				t.Errorf("the key isn't in %s", keyFile)
+			}
+
+			if _, err := os.Stat(fallback); !os.IsNotExist(err) {
+				t.Errorf("%s is still there: %v", fallback, err)
+			}
+
+			apps := w.Record(t)
+			if len(apps) != 1 || apps[0].KeyStore != "file" || apps[0].KeyFile != keyFile {
+				t.Errorf("record = %+v", apps)
+			}
+
+			wantLacks(t, "record", readFile(t, w.RecordPath()), "unfinished")
+			wantRepoCreds(t, w, spec.UserRepo, spec.UserAppID, spec.UserAppSlug, spec.UserAppClientID, w.Keys[0])
+		})
+	}
+}
+
+// B5: setup run again for an app it left unfinished, when deleting the key
+// file it left fails after the key is in the store and the app recorded as
+// finished, installs the app anyway, then exits 1 saying to delete the file.
+func TestGitHubAppSetupRunAgainInstallsWhenDeletingTheKeyFileFails(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root deletes in a read-only directory")
+	}
+
+	w := spec.NewAppWorld(t, spec.WorldOptions{})
+	dir := filepath.Join(w.DataDir(), "left")
+	fallback := filepath.Join(dir, "key.pem")
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(fallback, []byte(w.Keys[0].KeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	record := spec.AppRecord(spec.AppUser, "user", spec.UserAppID, spec.UserAppSlug, spec.UserAppClientID, "file", fallback,
+		spec.KeyRecord{FP: spec.Fingerprint(t, w.Keys[0]), Stored: true})
+	w.WriteRecord(t, strings.Replace(record, "    keys:\n", "    unfinished: file\n    keys:\n", 1))
+	w.Fake.Install(spec.UserAppID, spec.AppUser, "selected", spec.UserRepo)
+
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+
+	res := w.App(t, "setup", "--repo", spec.UserRepo, "--no-browser", "--apply")
+	wantExit(t, res, 1)
+	wantContains(t, "stderr", res.Stderr, "delete it yourself", fallback,
+		"Stopped part way.\nDone:\n  - store its key in key store file\n  - record the app with key store file\n", "Partly done:\n  - delete the key file")
+
+	apps := w.Record(t)
+	if len(apps) != 1 || apps[0].KeyStore != "file" || apps[0].KeyFile != w.UserKeyFile() {
+		t.Errorf("record = %+v", apps)
+	}
+
+	wantLacks(t, "record", readFile(t, w.RecordPath()), "unfinished")
+	wantRepoCreds(t, w, spec.UserRepo, spec.UserAppID, spec.UserAppSlug, spec.UserAppClientID, w.Keys[0])
 }
