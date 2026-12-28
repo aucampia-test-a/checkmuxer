@@ -44,34 +44,44 @@ func Build() (func() error, error) {
 	}
 
 	binary = filepath.Join(dir, "checkmuxer")
-
-	// Not with -race even when the tests are: a race-built checkmuxer starts
-	// so slowly that the spec tests, which run it hundreds of times, take
-	// minutes in CI.
-	args := []string{"build", "-o", binary}
-
 	coverDir = os.Getenv(CoverDirVar)
-	if coverDir != "" {
-		args = append(args, "-cover", "-covermode=atomic", "-coverpkg=./...")
-	}
 
-	cmd := exec.CommandContext(context.Background(), "go", append(args, ".")...)
-	cmd.Dir = repoRoot
-
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return nil, errors.Join(fmt.Errorf("go build: %w\n%s", err, output), os.RemoveAll(dir))
+	if err := buildCheckmuxer(); err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
 
 	ghStubDir = filepath.Join(dir, "ghstub")
 
-	stub := exec.CommandContext(context.Background(), "go", "build", "-o", filepath.Join(ghStubDir, "gh"), "./tests/support/spec/ghstub")
-	stub.Dir = repoRoot
-
-	if output, err := stub.CombinedOutput(); err != nil {
-		return nil, errors.Join(fmt.Errorf("go build the gh stub: %w\n%s", err, output), os.RemoveAll(dir))
+	if err := goBuild("build", "-o", filepath.Join(ghStubDir, "gh"), "./tests/support/spec/ghstub"); err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
 
 	return func() error { return os.RemoveAll(dir) }, nil
+}
+
+// buildCheckmuxer builds checkmuxer as binary, for coverage when coverDir is
+// set, with speccover, so that each run has a GOCOVERDIR of its own.
+func buildCheckmuxer() error {
+	// Not with -race even when the tests are: a race-built checkmuxer starts
+	// so slowly that the spec tests, which run it hundreds of times, take
+	// minutes in CI.
+	args := []string{"build", "-o", binary}
+	if coverDir != "" {
+		args = append(args, "-tags=speccover", "-cover", "-covermode=atomic", "-coverpkg=./...")
+	}
+
+	return goBuild(append(args, ".")...)
+}
+
+func goBuild(args ...string) error {
+	cmd := exec.CommandContext(context.Background(), "go", args...)
+	cmd.Dir = repoRoot
+
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("go %s: %w\n%s", strings.Join(args, " "), err, output)
+	}
+
+	return nil
 }
 
 // readSources reads the Go sources the binaries are built from, once, from
